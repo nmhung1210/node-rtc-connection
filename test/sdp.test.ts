@@ -16,10 +16,11 @@ describe('RTCSessionDescription', () => {
     assert.strictEqual(d.sdp, 'v=0\r\n');
   });
 
-  it('defaults to null when nothing is provided', () => {
-    const d = new RTCSessionDescription();
-    assert.strictEqual(d.type, null);
-    assert.strictEqual(d.sdp, null);
+  it('requires a type and defaults sdp to an empty string', () => {
+    assert.throws(() => new RTCSessionDescription(undefined as any), TypeError);
+    const d = new RTCSessionDescription({ type: 'offer' });
+    assert.strictEqual(d.type, 'offer');
+    assert.strictEqual(d.sdp, '');
   });
 
   it('rejects an invalid type in the constructor', () => {
@@ -32,12 +33,13 @@ describe('RTCSessionDescription', () => {
     }
   });
 
-  it('validates the type setter and allows the sdp setter', () => {
-    const d = new RTCSessionDescription();
-    d.type = 'answer';
+  it('exposes readonly type and sdp properties', () => {
+    const d = new RTCSessionDescription({ type: 'answer', sdp: 'v=0\r\nx' });
     assert.strictEqual(d.type, 'answer');
-    assert.throws(() => { d.type = 'nope'; }, TypeError);
-    d.sdp = 'v=0\r\nx';
+    assert.strictEqual(d.sdp, 'v=0\r\nx');
+    (d as any).type = 'offer';
+    (d as any).sdp = 'changed';
+    assert.strictEqual(d.type, 'answer');
     assert.strictEqual(d.sdp, 'v=0\r\nx');
   });
 

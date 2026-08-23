@@ -27,14 +27,39 @@ describe('RTCIceCandidate', () => {
       assert.strictEqual(candidate.sdpMLineIndex, 0);
     });
 
-    it('should throw if both sdpMid and sdpMLineIndex are null', () => {
+    it('should validate sdpMLineIndex as an unsigned short', () => {
       assert.throws(() => {
         new RTCIceCandidate({
-          candidate: 'test',
-          sdpMid: null,
-          sdpMLineIndex: null
+          candidate: 'candidate:1 1 udp 2130706431 192.168.1.1 54321 typ host',
+          sdpMLineIndex: -1
         });
       }, TypeError);
+      assert.throws(() => {
+        new RTCIceCandidate({
+          candidate: 'candidate:1 1 udp 2130706431 192.168.1.1 54321 typ host',
+          sdpMLineIndex: 65536
+        });
+      }, TypeError);
+    });
+
+    it('should allow null sdpMid and sdpMLineIndex on the candidate object', () => {
+      const candidate = new RTCIceCandidate({
+        candidate: 'test',
+        sdpMid: null,
+        sdpMLineIndex: null
+      });
+
+      assert.strictEqual(candidate.sdpMid, null);
+      assert.strictEqual(candidate.sdpMLineIndex, null);
+    });
+
+    it('should allow omitted sdpMid and sdpMLineIndex on the candidate object', () => {
+      const candidate = new RTCIceCandidate({
+        candidate: 'candidate:1 1 udp 2130706431 192.168.1.1 54321 typ host'
+      });
+
+      assert.strictEqual(candidate.sdpMid, null);
+      assert.strictEqual(candidate.sdpMLineIndex, null);
     });
 
     it('should accept empty candidate string', () => {
@@ -65,7 +90,7 @@ describe('RTCIceCandidate', () => {
       });
 
       assert.strictEqual(candidate.foundation, '842163049');
-      assert.strictEqual(candidate.component, '1');
+      assert.strictEqual(candidate.component, 'rtp');
       assert.strictEqual(candidate.protocol, 'udp');
       assert.strictEqual(candidate.priority, 2130706431);
       assert.strictEqual(candidate.address, '192.168.1.100');
@@ -105,6 +130,17 @@ describe('RTCIceCandidate', () => {
 
       assert.strictEqual(candidate.protocol, 'tcp');
       assert.strictEqual(candidate.tcpType, 'active');
+    });
+
+    it('should expose relayProtocol and url when available', () => {
+      const candidate = new RTCIceCandidate({
+        candidate: 'candidate:842163049 1 udp 16777215 198.51.100.1 54321 typ relay raddr 192.168.1.100 rport 54400 relay-protocol udp',
+        sdpMid: 'data',
+        url: 'turn:turn.example.com:3478?transport=udp'
+      });
+
+      assert.strictEqual(candidate.relayProtocol, 'udp');
+      assert.strictEqual(candidate.url, 'turn:turn.example.com:3478?transport=udp');
     });
 
     it('should handle invalid candidate format gracefully', () => {
@@ -157,7 +193,7 @@ describe('RTCIceCandidate', () => {
     });
 
     it('should return parsed component', () => {
-      assert.strictEqual(fullCandidate.component, '1');
+      assert.strictEqual(fullCandidate.component, 'rtp');
     });
 
     it('should return parsed priority', () => {
@@ -206,14 +242,14 @@ describe('RTCIceCandidate', () => {
       assert.strictEqual(json.usernameFragment, 'frag123');
     });
 
-    it('should omit null values from JSON', () => {
+    it('should include null usernameFragment in JSON', () => {
       const candidate = new RTCIceCandidate({
         candidate: 'candidate:1 1 udp 2130706431 192.168.1.1 54321 typ host',
         sdpMid: 'data'
       });
 
       const json = candidate.toJSON();
-      assert.ok(!('usernameFragment' in json));
+      assert.strictEqual(json.usernameFragment, null);
     });
   });
 

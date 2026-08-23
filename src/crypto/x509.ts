@@ -7,7 +7,7 @@
  * a=fingerprint as the hash of the DER-encoded certificate (RFC 8122), which
  * the peer verifies against the certificate presented during the DTLS
  * handshake. Node has no certificate builder, so we assemble a minimal but
- * spec-valid ECDSA P-256 / ecdsa-with-SHA256 certificate by hand.
+ * spec-valid ECDSA P-256 or RSA-2048 certificate by hand.
  */
 
 'use strict';
@@ -25,6 +25,10 @@ export interface GenerateSelfSignedOptions {
   days?: number;
   /** Override start time (default: now - 1 day). */
   notBefore?: Date;
+  /** Key type to generate. */
+  keyType?: 'ECDSA' | 'RSA';
+  /** RSA modulus length in bits. */
+  rsaModulusLength?: number;
 }
 
 /**
@@ -44,6 +48,7 @@ export const OID = Object.freeze({
   ecPublicKey: '1.2.840.10045.2.1',
   prime256v1: '1.2.840.10045.3.1.7',
   ecdsaWithSHA256: '1.2.840.10045.4.3.2',
+  sha256WithRSAEncryption: '1.2.840.113549.1.1.11',
   commonName: '2.5.4.3',
 });
 
@@ -70,7 +75,18 @@ function ecdsaWithSHA256AlgId(): Buffer {
 }
 
 /**
- * Generate a self-signed ECDSA P-256 certificate.
+ * The AlgorithmIdentifier for sha256WithRSAEncryption includes NULL params.
+ * @returns {Buffer}
+ */
+function sha256WithRSAEncryptionAlgId(): Buffer {
+  return der.encodeSequence([
+    der.encodeOID(OID.sha256WithRSAEncryption),
+    der.encodeNull(),
+  ]);
+}
+
+/**
+ * Generate a self-signed certificate.
  *
  * @param {GenerateSelfSignedOptions} [options]
  * @returns {SelfSignedCertificate}
@@ -81,10 +97,16 @@ export function generateSelfSigned(
   const commonName =
     options.commonName || `WebRTC-${crypto.randomBytes(8).toString('hex')}`;
   const days = options.days || 30;
+  const keyType = options.keyType || 'ECDSA';
 
-  const { publicKey, privateKey } = crypto.generateKeyPairSync('ec', {
-    namedCurve: 'prime256v1',
-  });
+  const { publicKey, privateKey } = keyType === 'RSA'
+    ? crypto.generateKeyPairSync('rsa', {
+        modulusLength: options.rsaModulusLength || 2048,
+        publicExponent: 0x10001,
+      })
+    : crypto.generateKeyPairSync('ec', {
+        namedCurve: 'prime256v1',
+      });
 
   // Node exports a complete SubjectPublicKeyInfo in DER — reuse verbatim.
   const spki = publicKey.export({ type: 'spki', format: 'der' }) as Buffer;
@@ -100,24 +122,27 @@ export function generateSelfSigned(
   if (serial[0] === 0) serial[0] = 0x01;
 
   const name = buildName(commonName);
+  const signatureAlgId = keyType === 'RSA'
+    ? sha256WithRSAEncryptionAlgId()
+    : ecdsaWithSHA256AlgId();
 
   // TBSCertificate (X.509 v3).
   const tbs = der.encodeSequence([
     der.encodeExplicit(0, der.encodeInteger(2)), // version v3 (value 2)
     der.encodeIntegerFromBuffer(serial), // serialNumber
-    ecdsaWithSHA256AlgId(), // signature algorithm
+    signatureAlgId, // signature algorithm
     name, // issuer (== subject, self-signed)
     der.encodeSequence([der.encodeTime(notBefore), der.encodeTime(notAfter)]),
     name, // subject
     spki, // subjectPublicKeyInfo
   ]);
 
-  // Sign the TBS. Node returns a DER ECDSA-Sig-Value (SEQUENCE { r, s }).
+  // Sign the TBS. ECDSA returns a DER ECDSA-Sig-Value; RSA returns PKCS#1 v1.5.
   const signature = crypto.sign('sha256', tbs, privateKey);
 
   const certDer = der.encodeSequence([
     tbs,
-    ecdsaWithSHA256AlgId(),
+    signatureAlgId,
     der.encodeBitString(signature),
   ]);
 

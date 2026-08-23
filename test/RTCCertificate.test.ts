@@ -27,12 +27,12 @@ describe('RTCCertificate', () => {
     });
 
     it('should generate certificate with custom expiration', async () => {
-      const futureTime = Date.now() + (90 * 24 * 60 * 60 * 1000); // 90 days
+      const duration = 90 * 24 * 60 * 60 * 1000; // 90 days
       const cert = await RTCCertificate.generateCertificate({
-        expires: futureTime
+        expires: duration
       });
 
-      assert.ok(Math.abs(cert.expires - futureTime) < 1000); // Within 1 second
+      assert.ok(Math.abs(cert.expires - (Date.now() + duration)) < 5000);
     });
 
     it('should generate certificate with custom days', async () => {
@@ -42,6 +42,16 @@ describe('RTCCertificate', () => {
 
       const expectedExpires = Date.now() + (60 * 24 * 60 * 60 * 1000);
       assert.ok(Math.abs(cert.expires - expectedExpires) < 5000); // Within 5 seconds
+    });
+
+    it('should generate RSA-2048 certificates', async () => {
+      const cert = await RTCCertificate.generateCertificate({
+        keyType: 'RSA',
+        rsaModulusLength: 2048
+      });
+
+      assert.strictEqual(cert.getKeyType(), 'rsa');
+      assert.ok(cert.getFingerprints().some((fp) => fp.algorithm === 'sha-256'));
     });
   });
 
@@ -113,12 +123,12 @@ describe('RTCCertificate', () => {
     });
 
     it('should reflect custom expiration time', async () => {
-      const customExpires = Date.now() + (7 * 24 * 60 * 60 * 1000); // 7 days
+      const customExpires = 7 * 24 * 60 * 60 * 1000; // 7 days
       const cert = await RTCCertificate.generateCertificate({
         expires: customExpires
       });
 
-      assert.ok(Math.abs(cert.expires - customExpires) < 1000);
+      assert.ok(Math.abs(cert.expires - (Date.now() + customExpires)) < 5000);
     });
   });
 
@@ -129,10 +139,9 @@ describe('RTCCertificate', () => {
     });
 
     it('should return true for expired certificate', async () => {
-      const pastTime = Date.now() - 1000; // 1 second ago
-      const cert = await RTCCertificate.generateCertificate({
-        expires: pastTime
-      });
+      const original = await RTCCertificate.generateCertificate();
+      const pem = original.toPEM();
+      const cert = RTCCertificate.fromPEM(pem.pemPrivateKey, pem.pemCertificate, Date.now() - 1000);
 
       assert.strictEqual(cert.isExpired(), true);
     });
@@ -206,7 +215,7 @@ describe('RTCCertificate', () => {
   });
 
   describe('isSupportedKeyParams', () => {
-    it('should support RSA with valid key sizes', () => {
+    it('should support W3C-required RSA-2048 parameters', () => {
       assert.strictEqual(
         RTCCertificate.isSupportedKeyParams({
           type: 'RSA',
@@ -217,40 +226,47 @@ describe('RTCCertificate', () => {
 
       assert.strictEqual(
         RTCCertificate.isSupportedKeyParams({
-          type: 'RSA',
-          rsaModulusLength: 1024
+          type: 'RSA'
         }),
         true
       );
 
+      assert.strictEqual(
+        RTCCertificate.isSupportedKeyParams({
+          type: 'RSASSA-PKCS1-v1_5',
+          rsaModulusLength: 2048,
+          publicExponent: new Uint8Array([1, 0, 1])
+        }),
+        true
+      );
+    });
+
+    it('should reject unsupported RSA parameters', () => {
+      assert.strictEqual(
+        RTCCertificate.isSupportedKeyParams({
+          type: 'RSA',
+          rsaModulusLength: 1024
+        }),
+        false
+      );
       assert.strictEqual(
         RTCCertificate.isSupportedKeyParams({
           type: 'RSA',
           rsaModulusLength: 4096
         }),
-        true
-      );
-    });
-
-    it('should reject RSA with invalid key sizes', () => {
-      assert.strictEqual(
-        RTCCertificate.isSupportedKeyParams({
-          type: 'RSA',
-          rsaModulusLength: 512
-        }),
         false
       );
-
       assert.strictEqual(
         RTCCertificate.isSupportedKeyParams({
           type: 'RSA',
-          rsaModulusLength: 8192
+          rsaModulusLength: 2048,
+          publicExponent: new Uint8Array([3])
         }),
         false
       );
     });
 
-    it('should support ECDSA with valid curves', () => {
+    it('should support ECDSA P-256', () => {
       assert.strictEqual(
         RTCCertificate.isSupportedKeyParams({
           type: 'ECDSA',
@@ -258,29 +274,27 @@ describe('RTCCertificate', () => {
         }),
         true
       );
+    });
 
+    it('should reject unsupported ECDSA curves', () => {
+      assert.strictEqual(
+        RTCCertificate.isSupportedKeyParams({
+          type: 'ECDSA',
+          namedCurve: 'P-192'
+        }),
+        false
+      );
       assert.strictEqual(
         RTCCertificate.isSupportedKeyParams({
           type: 'ECDSA',
           namedCurve: 'P-384'
         }),
-        true
+        false
       );
-
       assert.strictEqual(
         RTCCertificate.isSupportedKeyParams({
           type: 'ECDSA',
           namedCurve: 'P-521'
-        }),
-        true
-      );
-    });
-
-    it('should reject ECDSA with invalid curves', () => {
-      assert.strictEqual(
-        RTCCertificate.isSupportedKeyParams({
-          type: 'ECDSA',
-          namedCurve: 'P-192'
         }),
         false
       );
@@ -305,14 +319,6 @@ describe('RTCCertificate', () => {
       );
     });
 
-    it('should default RSA to 2048 bits if not specified', () => {
-      assert.strictEqual(
-        RTCCertificate.isSupportedKeyParams({
-          type: 'RSA'
-        }),
-        true
-      );
-    });
   });
 
   describe('getPrivateKey and getPublicKey', () => {
