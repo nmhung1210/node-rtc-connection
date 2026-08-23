@@ -52,6 +52,7 @@ class DataChannelManager extends EventEmitter {
   #channels: Map<number, ChannelEntry>; // streamId -> { channel, acked }
   #nextStreamId: number;
   #onSctpMessageBound: (m: SctpMessage) => void;
+  #onSctpDataAckedBound: (ack: { streamId: number; bytes: number }) => void;
 
   /**
    * @param {import('./association').SctpAssociation} association
@@ -64,7 +65,9 @@ class DataChannelManager extends EventEmitter {
     this.#nextStreamId = isDtlsClient ? 0 : 1;
 
     this.#onSctpMessageBound = (m: SctpMessage) => this.#onSctpMessage(m);
+    this.#onSctpDataAckedBound = (ack: { streamId: number; bytes: number }) => this.#onSctpDataAcked(ack);
     this.#sctp.on('message', this.#onSctpMessageBound);
+    this.#sctp.on('dataacked', this.#onSctpDataAckedBound);
   }
 
   /**
@@ -140,7 +143,7 @@ class DataChannelManager extends EventEmitter {
       }
       // EMPTY PPIDs still need one byte on the wire (RFC 8831 §6.6).
       const payload = data.length === 0 ? Buffer.from([0]) : data;
-      this.#sctp.sendData(streamId, ppid, payload, { unordered });
+      this.#sctp.sendData(streamId, ppid, payload, { unordered, bufferedBytes: data.length });
     };
     const onClose = (): void => this.#removeChannel(streamId);
     this.#channels.set(streamId, { channel, acked, sender, onClose });
@@ -160,9 +163,16 @@ class DataChannelManager extends EventEmitter {
   /** Tear down the manager: detach the SCTP listener and drop all channels. */
   close(): void {
     this.#sctp.removeListener('message', this.#onSctpMessageBound);
+    this.#sctp.removeListener('dataacked', this.#onSctpDataAckedBound);
     for (const streamId of [...this.#channels.keys()]) {
       this.#removeChannel(streamId);
     }
+  }
+
+  #onSctpDataAcked(ack: { streamId: number; bytes: number }): void {
+    const entry = this.#channels.get(ack.streamId);
+    if (!entry) return;
+    entry.channel.emit(RTCDataChannelEvents.BUFFERED_AMOUNT_DECREASE, ack.bytes);
   }
 
   #onSctpMessage(m: SctpMessage): void {

@@ -35,6 +35,14 @@ async function setup() {
   return { clientMgr, serverMgr };
 }
 
+async function waitForCondition(check: () => boolean, timeoutMs = 2500): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!check()) {
+    if (Date.now() > deadline) throw new Error('Timed out waiting for condition');
+    await new Promise((r) => setTimeout(r, 10));
+  }
+}
+
 describe('Data channel stack', () => {
   it('opens a channel via DCEP and fires open on both ends', async () => {
     const { clientMgr, serverMgr } = await setup();
@@ -103,5 +111,38 @@ describe('Data channel stack', () => {
     const data = await got;
     assert.ok(data instanceof ArrayBuffer, 'binary should arrive as ArrayBuffer');
     assert.deepStrictEqual(new Uint8Array(data), original);
+  });
+
+  it('tracks bufferedAmount until SCTP SACKs drain queued user bytes', async () => {
+    const { clientMgr, serverMgr } = await setup();
+    const remoteP = new Promise<any>((resolve) => {
+      serverMgr.on('open-request', (info: any) => {
+        const ch = new RTCDataChannel(info.label, { ordered: info.ordered });
+        serverMgr.acceptChannel(ch, info);
+        resolve(ch);
+      });
+    });
+    const local = new RTCDataChannel('buffered', { ordered: true });
+    const localOpen = new Promise((r) => local.on('open', r));
+    clientMgr.openChannel(local, { ordered: true });
+    await localOpen;
+    await remoteP;
+
+    local.bufferedAmountLowThreshold = 64 * 1024;
+    let lowHits = 0;
+    local.onbufferedamountlow = () => { lowHits++; };
+
+    const chunk = new Uint8Array(32 * 1024);
+    let maxBuffered = 0;
+    for (let i = 0; i < 4; i++) {
+      local.send(chunk);
+      maxBuffered = Math.max(maxBuffered, local.bufferedAmount);
+    }
+
+    assert.ok(maxBuffered > local.bufferedAmountLowThreshold);
+    assert.ok(local.bufferedAmount > 0);
+
+    await waitForCondition(() => local.bufferedAmount === 0 && lowHits === 1);
+    assert.strictEqual(lowHits, 1);
   });
 });

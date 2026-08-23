@@ -7,6 +7,17 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Fixed
+- W3C event compatibility for `RTCPeerConnection` and `RTCDataChannel`:
+  `onicecandidate`, `ondatachannel`, `onopen`, `onmessage`,
+  `onbufferedamountlow`, and related `on...` handlers now fire alongside the
+  existing EventEmitter events, and `addEventListener`/`removeEventListener`
+  are available for public events.
+- Completed ICE gathering now folds gathered local candidates into
+  `localDescription.sdp` and appends `a=end-of-candidates`, so non-trickle
+  signaling flows can send SDP after `iceGatheringState === 'complete'`.
+- `RTCDataChannel.bufferedAmount` now tracks outbound user bytes until SCTP
+  SACK acknowledgements drain them, and `bufferedamountlow` fires only when the
+  value crosses the configured threshold from above to at or below it.
 - Reliable SCTP DATA chunks are retransmitted with exponential backoff until
   SACKed, so a lost DTLS/UDP datagram no longer stalls delivery forever.
 - STUN/TURN requests now settle cleanly on close or failed sends, malformed

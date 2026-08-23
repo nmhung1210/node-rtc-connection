@@ -18,6 +18,14 @@ import * as sdpUtils from '../sdp/sdp-utils';
 import { IceCredentials, Fingerprint } from '../sdp/sdp-utils';
 import { TransportStack } from '../transport-stack';
 import type { OpenRequestInfo } from '../sctp/datachannel-manager';
+import {
+  addEventTargetListener,
+  dispatchEventTargetListeners,
+  emitWithEventTarget,
+  EventHandler,
+  EventListener,
+  removeEventTargetListener,
+} from '../foundation/EventTargetShim';
 
 /** Configuration accepted by {@link RTCPeerConnection}. */
 export interface RTCConfiguration {
@@ -58,6 +66,15 @@ export const RTCPeerConnectionState = Object.freeze({
 });
 
 export class RTCPeerConnection extends EventEmitter {
+  onconnectionstatechange: EventHandler = null;
+  ondatachannel: EventHandler = null;
+  onerror: EventHandler = null;
+  onicecandidate: EventHandler = null;
+  oniceconnectionstatechange: EventHandler = null;
+  onicegatheringstatechange: EventHandler = null;
+  onnegotiationneeded: EventHandler = null;
+  onsignalingstatechange: EventHandler = null;
+
   #configuration: RTCConfiguration;
   #signalingState: string;
   #iceGatheringState: string;
@@ -107,6 +124,25 @@ export class RTCPeerConnection extends EventEmitter {
     this.#localCandidates = [];
   }
 
+  override emit(eventName: string | symbol, ...args: unknown[]): boolean {
+    return emitWithEventTarget(this, eventName, args, () => super.emit(eventName, ...args));
+  }
+
+  addEventListener(type: string, listener: EventListener | null): void {
+    addEventTargetListener(this, type, listener);
+  }
+
+  removeEventListener(type: string, listener: EventListener | null): void {
+    removeEventTargetListener(this, type, listener);
+  }
+
+  dispatchEvent(event: Record<string, unknown>): boolean {
+    if (typeof event.type !== 'string') {
+      throw new TypeError('event.type must be a string');
+    }
+    return dispatchEventTargetListeners(this, event.type, [event]);
+  }
+
   // ---- lazy init ----------------------------------------------------------
 
   async #ensureCertificate(): Promise<RTCCertificate> {
@@ -150,6 +186,7 @@ export class RTCPeerConnection extends EventEmitter {
     stack.on('candidate', (c: StackCandidate) => {
       const init: RTCIceCandidateInit = { candidate: c.sdp, sdpMid: '0', sdpMLineIndex: 0, usernameFragment: this.#localIce.usernameFragment };
       this.#localCandidates.push(init);
+      this.#syncLocalDescriptionCandidates(false);
       this.emit('icecandidate', { candidate: init });
     });
 
@@ -292,6 +329,7 @@ export class RTCPeerConnection extends EventEmitter {
         iceServers: this.#configuration.iceServers || [],
         iceTransportPolicy: this.#configuration.iceTransportPolicy || 'all',
       });
+      this.#syncLocalDescriptionCandidates(true);
       this.#iceGatheringState = RTCIceGatheringState.COMPLETE;
       this.emit('icegatheringstatechange');
       // Signal end-of-candidates.
@@ -299,6 +337,15 @@ export class RTCPeerConnection extends EventEmitter {
       this.#maybeStartChecks();
     }
     this.emit('signalingstatechange');
+  }
+
+  #syncLocalDescriptionCandidates(includeEndOfCandidates: boolean): void {
+    if (!this.#localDescription || !this.#localDescription.sdp) return;
+    this.#localDescription.sdp = sdpUtils.withCandidates(
+      this.#localDescription.sdp,
+      this.#localCandidates,
+      includeEndOfCandidates
+    );
   }
 
   async setRemoteDescription(description: RTCSessionDescriptionInit): Promise<void> {
