@@ -190,7 +190,6 @@ export class RTCPeerConnection extends EventEmitter {
   }
 
   #verifyRemoteFingerprint(fp: { algorithm: string; value: string }): boolean {
-    if (this.#remoteFingerprints.length === 0) return true; // not yet known
     return this.#remoteFingerprints.some(
       (rf) => rf.algorithm === fp.algorithm && rf.value.toUpperCase() === fp.value.toUpperCase()
     );
@@ -316,6 +315,9 @@ export class RTCPeerConnection extends EventEmitter {
 
     this.#remoteIce = sdpUtils.parseIceParameters(description.sdp);
     const dtls = sdpUtils.parseDtlsParameters(description.sdp);
+    if (!dtls.fingerprints.some((fp) => fp.algorithm === 'sha-256')) {
+      throw new Error('Remote SDP is missing a supported DTLS fingerprint');
+    }
     this.#remoteFingerprints = dtls.fingerprints;
     this.#remoteSetup = dtls.setup ?? null;
 

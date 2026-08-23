@@ -16,6 +16,16 @@ function wire(a: any, b: any) {
   b.on('output', (pkt: any) => { const c = Buffer.from(pkt); setImmediate(() => a.receivePacket(c)); });
 }
 
+function waitForMessage(sctp: SctpAssociation, timeoutMs = 2500): Promise<any> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return Promise.race([
+    new Promise<any>((resolve) => sctp.once('message', resolve)),
+    new Promise<any>((_, reject) => {
+      timer = setTimeout(() => reject(new Error('Timed out waiting for SCTP message')), timeoutMs);
+    }),
+  ]).finally(() => { if (timer) clearTimeout(timer); });
+}
+
 /** Create a wired, established client/server pair. */
 async function establishedPair() {
   const client = new SctpAssociation({ isClient: true });
@@ -57,6 +67,45 @@ describe('SCTP association', () => {
     const msg = await gotS;
     assert.strictEqual(msg.data.length, 5000);
     assert.ok(msg.data.equals(big));
+  });
+
+  it('retransmits DATA chunks that are not acknowledged', async () => {
+    const client = new SctpAssociation({ isClient: true });
+    const server = new SctpAssociation({ isClient: false });
+    let dropNextClientData = false;
+    let dropped = false;
+
+    client.on('output', (pkt: Buffer) => {
+      const copy = Buffer.from(pkt);
+      const hasData = C.parseChunks(copy).some((c: C.ParsedChunk) => c.type === C.CHUNK_TYPE.DATA);
+      if (dropNextClientData && hasData) {
+        dropNextClientData = false;
+        dropped = true;
+        return;
+      }
+      setImmediate(() => server.receivePacket(copy));
+    });
+    server.on('output', (pkt: Buffer) => setImmediate(() => client.receivePacket(Buffer.from(pkt))));
+
+    const up = Promise.all([
+      new Promise((r) => client.on('established', r)),
+      new Promise((r) => server.on('established', r)),
+    ]);
+    server.start();
+    client.start();
+    await up;
+
+    dropNextClientData = true;
+    const got = waitForMessage(server);
+    client.sendData(1, PPID.STRING, Buffer.from('retry-me'));
+    const msg = await got;
+
+    assert.equal(dropped, true);
+    assert.strictEqual(msg.streamId, 1);
+    assert.strictEqual(msg.ppid, PPID.STRING);
+    assert.strictEqual(msg.data.toString(), 'retry-me');
+    client.shutdown();
+    server.shutdown();
   });
 
   it('carries a DCEP open/ack exchange', async () => {

@@ -138,6 +138,7 @@ class DtlsConnection extends EventEmitter {
   // always do (mutual auth); a TURN-over-DTLS server (coturn) does not, so we
   // must then omit our Certificate / CertificateVerify per TLS.
   #certRequested: boolean;
+  #peerCertificateVerified: boolean;
 
   // Client role: the encoded first (cookieless) ClientHello. When the server
   // skips HelloVerifyRequest (browsers do, for data channels), this message is
@@ -193,6 +194,7 @@ class DtlsConnection extends EventEmitter {
 
     this.#handshakeDone = false;
     this.#certRequested = false;
+    this.#peerCertificateVerified = false;
   }
 
   /** Begin the handshake (client sends the first flight). */
@@ -324,6 +326,9 @@ class DtlsConnection extends EventEmitter {
       try {
         this.#handleRecord(rec);
       } catch (err) {
+        if (this.state === STATE.CONNECTED) {
+          return;
+        }
         this.#fail(err instanceof Error ? err : new Error(String(err)));
         return;
       }
@@ -685,6 +690,9 @@ class DtlsConnection extends EventEmitter {
         this.#appendInboundTranscript(type, body);
         break;
       case P.HANDSHAKE_TYPE.FINISHED:
+        if (!this.#remoteCertDer || !this.#peerCertificateVerified) {
+          throw new Error('Client certificate authentication missing');
+        }
         this.#verifyPeerFinished(body, P.FINISHED_LABEL.CLIENT);
         this.#appendInboundTranscript(type, body);
         // Server responds with its own CCS + Finished.
@@ -858,6 +866,7 @@ class DtlsConnection extends EventEmitter {
     const pub = this.#publicKeyFromCert(this.#remoteCertDer!);
     const ok = crypto.verify('sha256', data, { key: pub, dsaEncoding: 'der' }, sig);
     if (!ok) throw new Error('Client CertificateVerify signature invalid');
+    this.#peerCertificateVerified = true;
   }
 
   // ---- Shared handshake helpers ------------------------------------------

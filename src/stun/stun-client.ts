@@ -70,6 +70,8 @@ const STUN_ATTRIBUTES = {
 } as const;
 
 const MAGIC_COOKIE = 0x2112a442;
+const REQUEST_TIMEOUT_MS = 5000;
+const CONNECT_TIMEOUT_MS = 5000;
 
 /**
  * Constructor options for {@link STUNClient}.
@@ -149,6 +151,7 @@ type TransactionResult = ReflexiveAddress | RelayAddress | RefreshResult | OkRes
  */
 interface Transaction {
   type?: string;
+  timeout: ReturnType<typeof setTimeout>;
   resolve: (result: TransactionResult) => void;
   reject: (error: Error) => void;
 }
@@ -204,6 +207,8 @@ class STUNClient extends EventEmitter {
   #dtls: DtlsConnection | null;
   #tls: tls.TLSSocket | null;
   #streamBuffer: Buffer;
+  #connectTimer: ReturnType<typeof setTimeout> | null;
+  #connectReject: ((error: Error) => void) | null;
 
   /**
    * Create a STUN client
@@ -234,6 +239,8 @@ class STUNClient extends EventEmitter {
     this.#dtls = null;
     this.#tls = null;
     this.#streamBuffer = Buffer.alloc(0);
+    this.#connectTimer = null;
+    this.#connectReject = null;
   }
 
   /**
@@ -255,11 +262,30 @@ class STUNClient extends EventEmitter {
     return new Promise<void>((resolve, reject) => {
       const socket = dgram.createSocket('udp4');
       this.#socket = socket;
-
-      socket.on('error', (err: Error) => {
-        console.error('STUN socket error:', err);
+      let settled = false;
+      const clearPending = (): void => {
+        this.#clearConnectTimer();
+        this.#connectReject = null;
+      };
+      const fail = (err: Error): void => {
+        if (settled) return;
+        settled = true;
+        clearPending();
+        try { socket.close(); } catch (_) {}
+        if (this.#socket === socket) this.#socket = null;
         reject(err);
-      });
+      };
+      const succeed = (): void => {
+        if (settled) return;
+        settled = true;
+        clearPending();
+        resolve();
+      };
+      this.#connectReject = fail;
+      this.#connectTimer = setTimeout(() => fail(new Error('STUN connect timeout')), CONNECT_TIMEOUT_MS);
+      if (this.#connectTimer.unref) this.#connectTimer.unref();
+
+      socket.once('error', fail);
 
       if (this.#secure) {
         // TURN-over-DTLS: wrap the link to the server in a DTLS 1.2 session.
@@ -280,15 +306,15 @@ class STUNClient extends EventEmitter {
 
         socket.on('message', (msg: Buffer) => dtls.handlePacket(msg));
         dtls.on('data', (data: Buffer) => this.#handleMessage(data, this.#fakeRinfo()));
-        dtls.on('connect', () => resolve());
-        dtls.on('error', (err: Error) => reject(err));
+        dtls.on('connect', succeed);
+        dtls.on('error', fail);
 
         socket.bind(() => dtls.start());
       } else {
         socket.on('message', (msg: Buffer, rinfo: dgram.RemoteInfo) => {
           this.#handleMessage(msg, rinfo);
         });
-        socket.bind(() => resolve());
+        socket.bind(succeed);
       }
     });
   }
@@ -303,13 +329,42 @@ class STUNClient extends EventEmitter {
   #connectTls(): Promise<void> {
     return new Promise<void>((resolve, reject) => {
       const socket = tls.connect(
-        { host: this.#server, port: this.#port, rejectUnauthorized: this.#rejectUnauthorized },
-        () => resolve()
+        { host: this.#server, port: this.#port, rejectUnauthorized: this.#rejectUnauthorized }
       );
       this.#tls = socket;
+      let settled = false;
+      const clearPending = (): void => {
+        this.#clearConnectTimer();
+        this.#connectReject = null;
+      };
+      const fail = (err: Error): void => {
+        if (settled) return;
+        settled = true;
+        clearPending();
+        try { socket.destroy(); } catch (_) {}
+        if (this.#tls === socket) this.#tls = null;
+        reject(err);
+      };
+      const succeed = (): void => {
+        if (settled) return;
+        settled = true;
+        clearPending();
+        resolve();
+      };
+      this.#connectReject = fail;
+      this.#connectTimer = setTimeout(() => fail(new Error('STUN connect timeout')), CONNECT_TIMEOUT_MS);
+      if (this.#connectTimer.unref) this.#connectTimer.unref();
       socket.on('data', (chunk: Buffer) => this.#onStreamData(chunk));
-      socket.on('error', (err: Error) => reject(err));
+      socket.once('secureConnect', succeed);
+      socket.once('error', fail);
     });
+  }
+
+  #clearConnectTimer(): void {
+    if (this.#connectTimer) {
+      clearTimeout(this.#connectTimer);
+      this.#connectTimer = null;
+    }
   }
 
   /**
@@ -359,7 +414,11 @@ class STUNClient extends EventEmitter {
       }
       return;
     }
-    this.#socket!.send(buf, this.#port, this.#server, (err) => {
+    if (!this.#socket) {
+      onError(new Error('STUN client is not connected'));
+      return;
+    }
+    this.#socket.send(buf, this.#port, this.#server, (err) => {
       if (err) onError(err);
     });
   }
@@ -378,9 +437,11 @@ class STUNClient extends EventEmitter {
       const timeout = setTimeout(() => {
         this.#transactions.delete(transactionId.toString('hex'));
         reject(new Error('STUN request timeout'));
-      }, 5000);
+      }, REQUEST_TIMEOUT_MS);
+      if (timeout.unref) timeout.unref();
 
       this.#transactions.set(transactionId.toString('hex'), {
+        timeout,
         resolve: (result: TransactionResult) => {
           clearTimeout(timeout);
           resolve(result);
@@ -517,10 +578,12 @@ class STUNClient extends EventEmitter {
       const timeout = setTimeout(() => {
         this.#transactions.delete(transactionId.toString('hex'));
         reject(new Error(`${requestType} request timeout`));
-      }, 5000);
+      }, REQUEST_TIMEOUT_MS);
+      if (timeout.unref) timeout.unref();
 
       this.#transactions.set(transactionId.toString('hex'), {
         type: requestType,
+        timeout,
         resolve: (result: TransactionResult) => {
           clearTimeout(timeout);
           resolve(result);
@@ -817,12 +880,16 @@ class STUNClient extends EventEmitter {
     if (magicCookie !== MAGIC_COOKIE) {
       return; // Not a STUN message
     }
+    if (msg.length < 20 + messageLength) {
+      return; // Truncated STUN message
+    }
+    const attrBytes = msg.slice(20, 20 + messageLength);
 
     // DATA indications are server-initiated (relayed peer data) and carry a
     // fresh transaction id that matches no pending request — handle them before
     // the transaction lookup.
     if (messageType === STUN_MESSAGE_TYPES.DATA_INDICATION) {
-      const attrs = this.#parseAttributes(msg.slice(20, 20 + messageLength), transactionId);
+      const attrs = this.#parseAttributes(attrBytes, transactionId);
       if (attrs.xorPeerAddress && attrs.data) {
         const info: DataEventInfo = {
           address: attrs.xorPeerAddress.address,
@@ -841,7 +908,7 @@ class STUNClient extends EventEmitter {
       return; // Unknown transaction
     }
 
-    const attributes = this.#parseAttributes(msg.slice(20, 20 + messageLength), transactionId);
+    const attributes = this.#parseAttributes(attrBytes, transactionId);
 
     // Handle STUN Binding responses
     if (messageType === STUN_MESSAGE_TYPES.BINDING_RESPONSE) {
@@ -949,7 +1016,7 @@ class STUNClient extends EventEmitter {
           attributes.mappedAddress = this.#parseAddress(value);
           break;
         case STUN_ATTRIBUTES.LIFETIME:
-          attributes.lifetime = value.readUInt32BE(0);
+          if (value.length >= 4) attributes.lifetime = value.readUInt32BE(0);
           break;
         case STUN_ATTRIBUTES.ERROR_CODE:
           attributes.errorCode = this.#parseErrorCode(value);
@@ -981,6 +1048,7 @@ class STUNClient extends EventEmitter {
    * @private
    */
   #parseXorAddress(data: Buffer, _transactionId: Buffer): AddressInfo | null {
+    if (data.length < 4) return null;
     const family = data.readUInt8(1);
     const xorPort = data.readUInt16BE(2);
 
@@ -988,6 +1056,7 @@ class STUNClient extends EventEmitter {
     const port = xorPort ^ (MAGIC_COOKIE >> 16);
 
     if (family === 0x01) {
+      if (data.length < 8) return null;
       // IPv4
       const xorAddress = data.readUInt32BE(4);
       const address = xorAddress ^ MAGIC_COOKIE;
@@ -1009,10 +1078,12 @@ class STUNClient extends EventEmitter {
    * @private
    */
   #parseAddress(data: Buffer): AddressInfo | null {
+    if (data.length < 4) return null;
     const family = data.readUInt8(1);
     const port = data.readUInt16BE(2);
 
     if (family === 0x01) {
+      if (data.length < 8) return null;
       // IPv4
       const address = data.slice(4, 8);
       return {
@@ -1032,6 +1103,7 @@ class STUNClient extends EventEmitter {
    * @private
    */
   #parseErrorCode(data: Buffer): string {
+    if (data.length < 4) return 'Unknown error';
     const errorClass = data.readUInt8(2) & 0x07;
     const errorNumber = data.readUInt8(3);
     const errorCode = errorClass * 100 + errorNumber;
@@ -1044,6 +1116,20 @@ class STUNClient extends EventEmitter {
    * Close the client
    */
   close(): void {
+    if (this.#connectReject) {
+      const reject = this.#connectReject;
+      this.#connectReject = null;
+      this.#clearConnectTimer();
+      reject(new Error('STUN client closed'));
+    } else {
+      this.#clearConnectTimer();
+    }
+    const err = new Error('STUN client closed');
+    for (const transaction of this.#transactions.values()) {
+      clearTimeout(transaction.timeout);
+      transaction.reject(err);
+    }
+    this.#transactions.clear();
     if (this.#dtls) {
       try { this.#dtls.close(); } catch (_) {}
       this.#dtls = null;
@@ -1053,10 +1139,9 @@ class STUNClient extends EventEmitter {
       this.#tls = null;
     }
     if (this.#socket) {
-      this.#socket.close();
+      try { this.#socket.close(); } catch (_) {}
       this.#socket = null;
     }
-    this.#transactions.clear();
   }
 }
 
