@@ -29,6 +29,20 @@ describe('STUN message codec', () => {
 });
 
 describe('ICE agent connectivity', () => {
+  it('does not emit host candidates when relay-only policy is requested', async () => {
+    const agent = new IceAgent({ role: 'controlling', localUfrag: 'aaaa', localPwd: 'pwd-a-pwd-a-pwd-a-pwd' });
+    let candidateCount = 0;
+    agent.on('candidate', () => { candidateCount++; });
+
+    try {
+      await agent.gather({ iceTransportPolicy: 'relay', iceServers: [] });
+      assert.strictEqual(candidateCount, 0);
+      assert.deepStrictEqual(agent.getLocalCandidates(), []);
+    } finally {
+      agent.close();
+    }
+  });
+
   it('completes checks, nominates a pair, and demuxes DTLS data', async () => {
     const a = new IceAgent({ role: 'controlling', localUfrag: 'aaaa', localPwd: 'pwd-a-pwd-a-pwd-a-pwd' });
     const b = new IceAgent({ role: 'controlled', localUfrag: 'bbbb', localPwd: 'pwd-b-pwd-b-pwd-b-pwd' });

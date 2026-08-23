@@ -294,7 +294,7 @@ class IceAgent extends EventEmitter {
     const iceServers = opts.iceServers || [];
     const relayOnly = opts.iceTransportPolicy === 'relay';
 
-    const hostEntries = await this.#gatherHosts();
+    const hostEntries = relayOnly ? [] : await this.#gatherHosts();
 
     // Server-reflexive + relay candidates need a host socket to originate from.
     for (const server of iceServers) {
@@ -320,7 +320,7 @@ class IceAgent extends EventEmitter {
     }
 
     if (relayOnly) {
-      // Drop host/srflx candidates and their transports from the working set.
+      // Drop any non-relay candidates that may have been learned indirectly.
       this.#localCandidates = this.#localCandidates.filter((c) => c.type === 'relay');
     }
 
@@ -347,10 +347,22 @@ class IceAgent extends EventEmitter {
   }
 
   #bindHost(address: string): Promise<HostEntry> {
-    return new Promise((resolve, _reject) => {
+    return new Promise((resolve, reject) => {
       const socket = dgram.createSocket('udp4');
-      socket.on('error', (err: Error) => this.emit('error', err));
+      let settled = false;
+      const fail = (err: Error): void => {
+        if (settled) {
+          this.#emitError(err);
+          return;
+        }
+        settled = true;
+        try { socket.close(); } catch (_) {}
+        reject(err);
+      };
+      socket.on('error', fail);
       socket.bind(0, address, () => {
+        if (settled) return;
+        settled = true;
         const { port } = socket.address();
         const transport = new HostTransport(socket);
         transport.onMessage = (msg, rinfo) => this.#onDatagram(transport, msg, rinfo);
@@ -391,13 +403,22 @@ class IceAgent extends EventEmitter {
       secure: parsed.scheme === 'turns',
       rejectUnauthorized: server.rejectUnauthorized,
     });
-    const alloc = await turn.allocateRelay(600) as { relayedAddress: string; relayedPort: number };
-    const transport = new RelayTransport(turn);
-    transport.onMessage = (msg, rinfo) => this.#onDatagram(transport, msg, rinfo);
-    this.#transports.push(transport);
-    this.#addLocalCandidate('relay', alloc.relayedAddress, alloc.relayedPort, transport, {
-      relatedAddress: parsed.host, relatedPort: parsed.port,
-    });
+    try {
+      const alloc = await turn.allocateRelay(600) as { relayedAddress: string; relayedPort: number };
+      const transport = new RelayTransport(turn);
+      transport.onMessage = (msg, rinfo) => this.#onDatagram(transport, msg, rinfo);
+      this.#transports.push(transport);
+      this.#addLocalCandidate('relay', alloc.relayedAddress, alloc.relayedPort, transport, {
+        relatedAddress: parsed.host, relatedPort: parsed.port,
+      });
+    } catch (err) {
+      turn.close();
+      throw err;
+    }
+  }
+
+  #emitError(err: Error): void {
+    if (this.listenerCount('error') > 0) this.emit('error', err);
   }
 
   #addLocalCandidate(
