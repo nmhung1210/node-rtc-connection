@@ -48,8 +48,8 @@ async function main() {
   const answerer = new RTCPeerConnection({ iceServers, iceTransportPolicy });
 
   // Trickle ICE candidates between the peers (here, a direct call).
-  offerer.on('icecandidate', (e: any) => { if (e.candidate) answerer.addIceCandidate(e.candidate); });
-  answerer.on('icecandidate', (e: any) => { if (e.candidate) offerer.addIceCandidate(e.candidate); });
+  offerer.on('icecandidate', (e: any) => { if (e.candidate) void answerer.addIceCandidate(e.candidate).catch(() => {}); });
+  answerer.on('icecandidate', (e: any) => { if (e.candidate) void offerer.addIceCandidate(e.candidate).catch(() => {}); });
 
   offerer.on('connectionstatechange', () =>
     console.log(`[offerer] connection: ${offerer.connectionState}`));
@@ -85,10 +85,10 @@ async function main() {
   // Offer / answer exchange.
   const offer = await offerer.createOffer();
   await offerer.setLocalDescription(offer);
-  await answerer.setRemoteDescription(offer);
+  await answerer.setRemoteDescription(offerer.localDescription!);
   const answer = await answerer.createAnswer();
   await answerer.setLocalDescription(answer);
-  await offerer.setRemoteDescription(answer);
+  await offerer.setRemoteDescription(answerer.localDescription!);
 
   let closed = false;
   function cleanup() {

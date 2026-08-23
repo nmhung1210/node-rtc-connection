@@ -12,6 +12,39 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `onbufferedamountlow`, and related `on...` handlers now fire alongside the
   existing EventEmitter events, and `addEventListener`/`removeEventListener`
   are available for public events.
+- `RTCPeerConnection` now follows the W3C current/pending description model for
+  local and remote descriptions, validates offer/answer/pranswer/rollback
+  transitions, and applies implicit rollback when a remote offer arrives during
+  local-offer glare.
+- `createOffer()` no longer commits the peer role before
+  `setLocalDescription()`, and `canTrickleIceCandidates` is now `null` until
+  remote SDP is applied, then reflects the remote SDP trickle-ICE support.
+- `addIceCandidate()` now follows W3C validation order for targetless non-empty
+  candidates, end-of-candidates, `sdpMid` vs. `sdpMLineIndex`,
+  `usernameFragment` generation matching, and appends accepted candidates to
+  the matching remote description.
+- `RTCDataChannel` now extends `EventTarget` while preserving the previous
+  Node-style event methods, supports `Blob` send/receive, enforces negotiated
+  SCTP `max-message-size`, and uses DOM-style send errors.
+- `RTCDataChannel` remote SCTP stream resets now transition through `closing`
+  before `close`; local channel close requests use SCTP RE-CONFIG stream reset.
+- DCEP validation is stricter: malformed OPEN messages, trailing OPEN bytes, or
+  data on an unopened stream cause the stream to be rejected/reset instead of
+  being ACKed or silently dropped.
+- `RTCIceCandidate` now matches W3C constructor behavior for missing
+  `sdpMid`/`sdpMLineIndex`, validates `sdpMLineIndex` as an unsigned short,
+  exposes `component` as `rtp`/`rtcp`, and includes null `usernameFragment` in
+  `toJSON()`.
+- `RTCSessionDescription` now requires `type`, defaults missing `sdp` to an
+  empty string, exposes readonly getters, and serializes non-null `type`/`sdp`.
+- `RTCError` is now a `DOMException` subclass named `OperationError`, requires
+  a valid W3C `errorDetail`, and validates WebRTC numeric fields as unsigned
+  long where required.
+- Certificate generation now supports the W3C-required ECDSA P-256 and
+  RSA-2048 algorithm identifiers. RSA certificate objects can be generated for
+  API compatibility, but configured transport certificates are still rejected
+  unless they are ECDSA P-256 because the DTLS transport negotiates only the
+  ECDSA cipher suite.
 - Completed ICE gathering now folds gathered local candidates into
   `localDescription.sdp` and appends `a=end-of-candidates`, so non-trickle
   signaling flows can send SDP after `iceGatheringState === 'complete'`.
