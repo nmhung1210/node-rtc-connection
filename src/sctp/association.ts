@@ -33,6 +33,7 @@ const MAX_PAYLOAD = 1200; // fragment user messages above this (fits DTLS/MTU)
 const MAX_OOO_CHUNKS = Math.ceil(DEFAULT_RWND / MAX_PAYLOAD);
 const RTO_INITIAL = 500;
 const RTO_MAX = 5000;
+const DATA_MAX_RETRANSMITS = 12;
 
 const STATE = Object.freeze({
   CLOSED: 'closed',
@@ -59,6 +60,7 @@ export interface SctpMessage {
 /** A queued DATA chunk awaiting SACK. */
 interface SentEntry {
   chunk: Buffer;
+  retransmits: number;
 }
 
 /** In-progress reassembly buffer for a fragmented user message. */
@@ -99,6 +101,8 @@ class SctpAssociation extends EventEmitter {
   #localTSN: number;
   #nextSSN: Map<number, number>; // streamId -> next outbound stream sequence
   #sentQueue: Map<number, SentEntry>; // tsn -> { chunk } awaiting SACK
+  #dataTimer: ReturnType<typeof setTimeout> | null;
+  #dataRto: number;
 
   // Receive side.
   #peerCumulativeTSN: number | null; // highest contiguous TSN received
@@ -128,6 +132,8 @@ class SctpAssociation extends EventEmitter {
     this.#localTSN = crypto.randomBytes(4).readUInt32BE(0) >>> 0;
     this.#nextSSN = new Map(); // streamId -> next outbound stream sequence
     this.#sentQueue = new Map(); // tsn -> { chunk } awaiting SACK
+    this.#dataTimer = null;
+    this.#dataRto = RTO_INITIAL;
 
     // Receive side.
     this.#peerCumulativeTSN = null; // highest contiguous TSN received
@@ -368,7 +374,7 @@ class SctpAssociation extends EventEmitter {
         unordered, beginning, ending,
       });
       const chunk = C.encodeChunk(C.CHUNK_TYPE.DATA, flags, body);
-      this.#sentQueue.set(tsn, { chunk });
+      this.#sentQueue.set(tsn, { chunk, retransmits: 0 });
       chunks.push(chunk);
       offset += slice.length;
     } while (offset < total);
@@ -377,6 +383,40 @@ class SctpAssociation extends EventEmitter {
     for (const chunk of chunks) {
       this.#emitPacket(this.#remoteTag, [chunk]);
     }
+    this.#armDataRetransmit();
+  }
+
+  #armDataRetransmit(): void {
+    if (this.#dataTimer || this.state !== STATE.ESTABLISHED || this.#sentQueue.size === 0) return;
+    this.#dataTimer = setTimeout(() => this.#retransmitData(), this.#dataRto);
+    if (this.#dataTimer.unref) this.#dataTimer.unref();
+  }
+
+  #clearDataTimer(): void {
+    if (this.#dataTimer) {
+      clearTimeout(this.#dataTimer);
+      this.#dataTimer = null;
+    }
+  }
+
+  #retransmitData(): void {
+    this.#dataTimer = null;
+    if (this.state !== STATE.ESTABLISHED || this.#sentQueue.size === 0) {
+      this.#dataRto = RTO_INITIAL;
+      return;
+    }
+
+    for (const [tsn, entry] of this.#sentQueue) {
+      if (entry.retransmits >= DATA_MAX_RETRANSMITS) {
+        this.#abort(`SCTP DATA retransmit limit exceeded for TSN ${tsn}`);
+        return;
+      }
+      entry.retransmits++;
+      this.#emitPacket(this.#remoteTag, [entry.chunk]);
+    }
+
+    this.#dataRto = Math.min(this.#dataRto * 2, RTO_MAX);
+    this.#armDataRetransmit();
   }
 
   #handleData(chunk: C.ParsedChunk): void {
@@ -494,6 +534,12 @@ class SctpAssociation extends EventEmitter {
         this.#sentQueue.delete((base + i - 1) >>> 0);
       }
     }
+    if (this.#sentQueue.size === 0) {
+      this.#clearDataTimer();
+      this.#dataRto = RTO_INITIAL;
+    } else {
+      this.#armDataRetransmit();
+    }
   }
 
   #handleHeartbeat(chunk: C.ParsedChunk): void {
@@ -524,6 +570,8 @@ class SctpAssociation extends EventEmitter {
    * the association is CLOSED they can never be drained, so drop them.
    */
   #releaseBuffers(): void {
+    this.#clearDataTimer();
+    this.#dataRto = RTO_INITIAL;
     this.#sentQueue.clear();
     this.#receivedOutOfOrder.clear();
     this.#fragments.clear();
