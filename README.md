@@ -191,6 +191,10 @@ const config = {
 const pc = new RTCPeerConnection(config);
 ```
 
+With `iceTransportPolicy: 'relay'`, only relay candidates are gathered. Host
+UDP sockets are not opened just to be filtered later, which keeps relay-only
+deployments from consuming local ports unnecessarily.
+
 ### ICE server URLs
 
 ICE server URLs are parsed with query-string support:
@@ -219,6 +223,10 @@ The default port is `3478` (`5349` for the `turns:` scheme).
 > (`turns:host:5349?transport=tcp`). Plain `turn:` (and STUN srflx) use UDP.
 > Unknown query parameters are preserved and ignored.
 
+STUN/TURN gather requests use finite timeouts. Closing a connection while a
+STUN/TURN request is in flight settles the pending request and releases the
+underlying socket or stream.
+
 #### TLS certificate validation (`turns:` over TCP)
 
 For TURN-over-TLS, the server's certificate is validated by default. To accept a
@@ -239,14 +247,30 @@ const config = {
 };
 ```
 
+## Transport Stability and Security
+
+The transport stack is designed to fail closed around peer identity:
+
+- Remote SDP must include a supported `a=fingerprint:sha-256 ...` line. SDP
+  without a supported DTLS fingerprint is rejected by `setRemoteDescription()`.
+- DTLS peers are verified against the SDP fingerprint before application data is
+  accepted.
+- DTLS server mode requires the peer to prove possession of its certificate with
+  `CertificateVerify`.
+
+Reliable data-channel messages are carried over SCTP DATA chunks. If a DATA
+chunk is not acknowledged by SACK, the association retransmits it with
+exponential backoff and aborts after repeated failure instead of keeping an
+undeliverable message queued forever.
+
 ## Data Channel API
 
 ```javascript
 // Create data channel with options
 const channel = pc.createDataChannel('myChannel', {
   ordered: true,           // Guarantee message order
-  maxRetransmits: 3,       // Max retransmissions (if not ordered)
-  maxPacketLifeTime: 3000, // Max packet lifetime in ms
+  maxRetransmits: 3,       // Advertised partial-reliability preference
+  maxPacketLifeTime: 3000, // Advertised packet lifetime preference
   protocol: 'custom',      // Sub-protocol
   negotiated: false,       // Manual negotiation
   id: 0                    // Channel ID (if negotiated)
@@ -276,6 +300,10 @@ channel.send(Buffer.from([1, 2, 3, 4])); // Binary data
 // Close channel
 channel.close();
 ```
+
+`maxRetransmits` and `maxPacketLifeTime` are signaled during DCEP channel setup,
+but full PR-SCTP abandon / FORWARD-TSN behavior is still limited. Reliable
+channels use SCTP retransmission until the peer acknowledges DATA chunks.
 
 ## RTCPeerConnection Events
 

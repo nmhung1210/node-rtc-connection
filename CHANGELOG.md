@@ -7,6 +7,19 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Fixed
+- Reliable SCTP DATA chunks are retransmitted with exponential backoff until
+  SACKed, so a lost DTLS/UDP datagram no longer stalls delivery forever.
+- STUN/TURN requests now settle cleanly on close or failed sends, malformed
+  STUN/TURN attributes are dropped instead of throwing from socket callbacks,
+  and STUN/TURN connects have a finite timeout.
+- ICE relay-only gathering avoids opening host UDP sockets, host socket bind
+  failures reject gathering instead of hanging, and failed TURN allocation closes
+  the temporary STUN/TURN client.
+- DTLS identity checks are stricter: remote SDP must include a supported
+  `sha-256` fingerprint, the peer fingerprint verifier no longer accepts an
+  empty fingerprint set, and DTLS servers require client CertificateVerify proof
+  before accepting the handshake. Malformed records received after DTLS is
+  connected are dropped instead of failing the connection.
 - Memory leaks on teardown and unbounded buffers (no public API change):
   - **Data channels** are now released when they close. The
     `DataChannelManager` dropped channels into a Map that only ever grew and
