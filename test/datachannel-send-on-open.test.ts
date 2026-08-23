@@ -43,12 +43,36 @@ describe('Data Channel transport contract', () => {
     assert.throws(() => channel.send('x'), /readyState is not "open"/);
   });
 
-  it('decrements bufferedAmount after the transport takes the data', () => {
+  it('keeps bufferedAmount until the transport reports drained bytes', () => {
     const channel = new RTCDataChannel('test');
     channel.on(RTCDataChannelEvents.SEND, () => {});
     channel.emit(RTCDataChannelEvents.OPEN);
     channel.send('abcde');
+    assert.strictEqual(channel.bufferedAmount, 5);
+    channel.emit(RTCDataChannelEvents.BUFFERED_AMOUNT_DECREASE, 5);
     assert.strictEqual(channel.bufferedAmount, 0);
+  });
+
+  it('supports W3C property handlers and addEventListener', () => {
+    const channel = new RTCDataChannel('test');
+    let propertyOpen = false;
+    let listenerOpen = false;
+
+    assert.strictEqual('onopen' in channel, true);
+    assert.strictEqual('onbufferedamountlow' in channel, true);
+    assert.strictEqual(typeof channel.addEventListener, 'function');
+
+    channel.onopen = (event: any) => {
+      propertyOpen = event.type === 'open' && event.target === channel;
+    };
+    channel.addEventListener('open', (event: any) => {
+      listenerOpen = event.type === 'open' && event.currentTarget === channel;
+    });
+
+    channel.emit(RTCDataChannelEvents.OPEN);
+
+    assert.strictEqual(propertyOpen, true);
+    assert.strictEqual(listenerOpen, true);
   });
 
   it('fires the public open event and assigns the id from transport events', () => {
