@@ -10,10 +10,12 @@
 
 import { describe, it } from 'node:test';
 import assert from 'node:assert';
+import { RTCPeerConnection } from '../src/peerconnection/RTCPeerConnection';
 import { TransportStack } from '../src/transport-stack';
 import * as C from '../src/sctp/chunks';
 import { applyChecksum } from '../src/sctp/crc32c';
 import * as x509 from '../src/crypto/x509';
+import * as sdp from '../src/sdp/sdp-utils';
 
 async function connectPair() {
   const certA = x509.generateSelfSigned({ commonName: 'A' });
@@ -84,6 +86,22 @@ describe('TransportStack peer-ABORT handling', () => {
     } finally {
       A.close();
       B.close();
+    }
+  });
+});
+
+describe('RTCPeerConnection DTLS fingerprint validation', () => {
+  it('rejects remote SDP without a supported fingerprint', async () => {
+    const pc = new RTCPeerConnection({ iceServers: [] });
+    const offer = sdp.generateOffer({ iceUfrag: 'ufrg', icePwd: 'pwd-value-pwd-value-pwd' });
+
+    try {
+      await assert.rejects(
+        pc.setRemoteDescription({ type: 'offer', sdp: offer }),
+        /fingerprint/i
+      );
+    } finally {
+      pc.close();
     }
   });
 });
