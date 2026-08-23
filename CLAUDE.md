@@ -83,20 +83,33 @@ package's `types` field points at `dist/types/index.d.ts`.
   only, secp256r1, extended master secret, mutual auth, HelloVerifyRequest
   cookie. `prf.ts`/`cipher.ts`/`protocol.ts`/`connection.ts`. **Gotcha:**
   CertificateVerify & ServerKeyExchange sign the *raw* handshake transcript —
-  `crypto.sign('sha256', …)` hashes internally, so never pre-hash.
+  `crypto.sign('sha256', …)` hashes internally, so never pre-hash. Remote SDP
+  must advertise a supported `sha-256` fingerprint; do not reintroduce any
+  "trust if no fingerprint is known" path. DTLS server mode also requires a
+  client CertificateVerify before accepting Finished.
 - **SCTP** (`src/sctp/`): `crc32c.ts` (Castagnoli), `chunks.ts` (codec),
   `association.ts` (4-way INIT/COOKIE setup, TSN, SACK with gap blocks,
   fragmentation), `dcep.ts` (RFC 8832 OPEN/ACK on PPID 50). Stream IDs: DTLS
-  client uses even, server odd. PPIDs: string 51/56, binary 53/57.
+  client uses even, server odd. PPIDs: string 51/56, binary 53/57. Reliable
+  DATA chunks are kept in `#sentQueue` until SACKed and retransmitted with
+  exponential backoff; close/abort must clear any retransmit timer and queued
+  payload buffers.
 - **ICE** (`src/ice/ice-agent.ts` + `stun-message.ts`): connectivity checks
   carry USERNAME, MESSAGE-INTEGRITY (HMAC-SHA1 keyed by ice-pwd), FINGERPRINT,
   PRIORITY, ICE-CONTROLLING/CONTROLLED, USE-CANDIDATE. Aggressive nomination.
   Gathers **host**, **srflx** (STUN binding), and **relay** (TURN ALLOCATE)
   candidates from `configuration.iceServers`; `iceTransportPolicy:'relay'`
-  forces relay-only. Each candidate carries a uniform `transport` (host UDP
-  socket or `RelayTransport` over `stun-client`) so checks and DTLS data flow
-  identically over either. `configuration.iceServers` is threaded
+  forces relay-only and should not open host sockets just to filter them out.
+  Host socket bind failures must reject gathering instead of hanging. Each
+  candidate carries a uniform `transport` (host UDP socket or `RelayTransport`
+  over `stun-client`) so checks and DTLS data flow identically over either.
+  `configuration.iceServers` is threaded
   RTCPeerConnection → `TransportStack.gather()` → `IceAgent.gather()`.
+- **STUN/TURN client** (`src/stun/stun-client.ts`): used for srflx discovery
+  and TURN relay allocation. Requests have finite timeouts, pending transactions
+  are rejected on close, and malformed attributes must be length-checked and
+  dropped rather than throwing from socket/TLS/DTLS callbacks. If TURN
+  allocation fails before a `RelayTransport` owns the client, close the client.
 
 ### History
 
@@ -113,6 +126,28 @@ Offerer is ICE-**controlling**; answerer is **controlled**. DTLS roles follow
 `a=setup`: offerer sends `actpass`, answerer picks `active` (→ DTLS client), so
 offerer becomes DTLS server. The DTLS client is also the SCTP INIT initiator
 (RFC 8832). See `_setupRolesAndStack` in `RTCPeerConnection.ts`.
+
+## Stability and security invariants
+
+When changing transport code, preserve these invariants:
+
+- Network input must not throw out of socket callbacks. Validate fixed-width
+  parser inputs before `readUInt*`; drop malformed STUN/TURN/DTLS/SCTP data or
+  surface a controlled transport error.
+- Never accept a peer identity without an SDP DTLS fingerprint. For
+  `RTCPeerConnection`, empty remote fingerprint sets are configuration errors,
+  not a permissive fallback.
+- Connected DTLS should ignore malformed/auth-failing records instead of
+  tearing down an established connection because of one stray UDP datagram.
+  Handshake-time authentication failures should still fail the handshake.
+- Timers and pending maps must be cleared on close/abort/fail. This includes
+  ICE checks, STUN/TURN transactions, DTLS retransmit state, SCTP INIT/DATA
+  retransmit timers, and buffered SCTP payload maps.
+- `iceTransportPolicy:'relay'` means relay-only candidate gathering. Do not
+  emit host candidates or keep extra host sockets open in that mode.
+- DCEP can advertise partial-reliability preferences, but full PR-SCTP
+  abandon/FORWARD-TSN behavior is not complete. Do not document or rely on it
+  as fully implemented without adding protocol support and tests.
 
 ## Verification (how correctness is proven, not assumed)
 
