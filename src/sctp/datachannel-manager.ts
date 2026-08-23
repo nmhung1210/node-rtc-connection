@@ -25,6 +25,7 @@ interface ChannelInit {
   maxRetransmits?: number | null;
   maxPacketLifeTime?: number | null;
   protocol?: string;
+  negotiated?: boolean;
 }
 
 /** A locally tracked channel and whether its DCEP open has been acked. */
@@ -35,6 +36,8 @@ interface ChannelEntry {
   sender: (data: Buffer, isBinary: boolean) => void;
   /** The CLOSE listener bound to this channel, kept so it can be detached. */
   onClose: () => void;
+  /** The close request listener bound to this channel. */
+  onCloseRequest: () => void;
 }
 
 /** Information surfaced on the 'open-request' event for an inbound channel. */
@@ -45,14 +48,21 @@ export interface OpenRequestInfo {
   ordered: boolean;
   channelType: number;
   reliabilityParameter: number;
+  maxRetransmits?: number;
+  maxPacketLifeTime?: number;
 }
 
 class DataChannelManager extends EventEmitter {
   #sctp: SctpAssociation;
   #channels: Map<number, ChannelEntry>; // streamId -> { channel, acked }
   #nextStreamId: number;
+  #isDtlsClient: boolean;
   #onSctpMessageBound: (m: SctpMessage) => void;
   #onSctpDataAckedBound: (ack: { streamId: number; bytes: number }) => void;
+  #onSctpStreamResetBound: (reset: { streamIds: number[] }) => void;
+  #onSctpStreamResetAckBound: (reset: { streamIds: number[] }) => void;
+  #onSctpCloseBound: () => void;
+  #onSctpErrorBound: (err: Error) => void;
 
   /**
    * @param {import('./association').SctpAssociation} association
@@ -63,11 +73,20 @@ class DataChannelManager extends EventEmitter {
     this.#sctp = association;
     this.#channels = new Map(); // streamId -> { channel, acked }
     this.#nextStreamId = isDtlsClient ? 0 : 1;
+    this.#isDtlsClient = isDtlsClient;
 
     this.#onSctpMessageBound = (m: SctpMessage) => this.#onSctpMessage(m);
     this.#onSctpDataAckedBound = (ack: { streamId: number; bytes: number }) => this.#onSctpDataAcked(ack);
+    this.#onSctpStreamResetBound = (reset: { streamIds: number[] }) => this.#onSctpStreamReset(reset.streamIds);
+    this.#onSctpStreamResetAckBound = (reset: { streamIds: number[] }) => this.#onSctpStreamResetAck(reset.streamIds);
+    this.#onSctpCloseBound = () => this.#forceCloseAll();
+    this.#onSctpErrorBound = (err: Error) => this.#errorAndCloseAll(err);
     this.#sctp.on('message', this.#onSctpMessageBound);
     this.#sctp.on('dataacked', this.#onSctpDataAckedBound);
+    this.#sctp.on('streamreset', this.#onSctpStreamResetBound);
+    this.#sctp.on('streamresetack', this.#onSctpStreamResetAckBound);
+    this.#sctp.on('close', this.#onSctpCloseBound);
+    this.#sctp.on('error', this.#onSctpErrorBound);
   }
 
   /**
@@ -76,10 +95,14 @@ class DataChannelManager extends EventEmitter {
    * @param {Object} init - { ordered, maxRetransmits, maxPacketLifeTime, protocol }
    */
   openChannel(channel: RTCDataChannel, init: ChannelInit = {}): void {
-    let streamId = channel.id;
+    this.#rejectUnsupportedReliability(init);
+    let streamId = channel.negotiated ? channel.id : null;
     if (streamId === null || streamId === undefined) {
       streamId = this.#allocateStreamId();
       channel.emit(RTCDataChannelEvents.SET_ID, streamId);
+    }
+    if (this.#channels.has(streamId)) {
+      throw new Error(`SCTP stream ${streamId} is already in use`);
     }
     this.#registerChannel(channel, streamId, false, init);
 
@@ -146,9 +169,11 @@ class DataChannelManager extends EventEmitter {
       this.#sctp.sendData(streamId, ppid, payload, { unordered, bufferedBytes: data.length });
     };
     const onClose = (): void => this.#removeChannel(streamId);
-    this.#channels.set(streamId, { channel, acked, sender, onClose });
+    const onCloseRequest = (): void => this.#requestChannelClose(streamId);
+    this.#channels.set(streamId, { channel, acked, sender, onClose, onCloseRequest });
     channel.on(RTCDataChannelEvents.SEND, sender);
     channel.on(RTCDataChannelEvents.CLOSE, onClose);
+    channel.on(RTCDataChannelEvents.CLOSE_REQUEST, onCloseRequest);
   }
 
   /** Drop a closed channel and detach its listeners. */
@@ -157,16 +182,29 @@ class DataChannelManager extends EventEmitter {
     if (!entry) return;
     entry.channel.removeListener(RTCDataChannelEvents.SEND, entry.sender);
     entry.channel.removeListener(RTCDataChannelEvents.CLOSE, entry.onClose);
+    entry.channel.removeListener(RTCDataChannelEvents.CLOSE_REQUEST, entry.onCloseRequest);
     this.#channels.delete(streamId);
+  }
+
+  #requestChannelClose(streamId: number): void {
+    const entry = this.#channels.get(streamId);
+    if (!entry) return;
+    try {
+      this.#sctp.resetOutgoingStream(streamId);
+    } catch {
+      entry.channel.emit(RTCDataChannelEvents.FORCE_CLOSE);
+    }
   }
 
   /** Tear down the manager: detach the SCTP listener and drop all channels. */
   close(): void {
     this.#sctp.removeListener('message', this.#onSctpMessageBound);
     this.#sctp.removeListener('dataacked', this.#onSctpDataAckedBound);
-    for (const streamId of [...this.#channels.keys()]) {
-      this.#removeChannel(streamId);
-    }
+    this.#sctp.removeListener('streamreset', this.#onSctpStreamResetBound);
+    this.#sctp.removeListener('streamresetack', this.#onSctpStreamResetAckBound);
+    this.#sctp.removeListener('close', this.#onSctpCloseBound);
+    this.#sctp.removeListener('error', this.#onSctpErrorBound);
+    this.#forceCloseAll();
   }
 
   #onSctpDataAcked(ack: { streamId: number; bytes: number }): void {
@@ -181,7 +219,10 @@ class DataChannelManager extends EventEmitter {
       return;
     }
     const entry = this.#channels.get(m.streamId);
-    if (!entry) return; // data for unknown channel
+    if (!entry) {
+      this.#rejectStream(m.streamId);
+      return;
+    }
     const isBinary = m.ppid === PPID.BINARY || m.ppid === PPID.BINARY_EMPTY || m.ppid === PPID.BINARY_PARTIAL;
     const isEmpty = m.ppid === PPID.STRING_EMPTY || m.ppid === PPID.BINARY_EMPTY;
     const data = isEmpty ? Buffer.alloc(0) : m.data;
@@ -191,9 +232,20 @@ class DataChannelManager extends EventEmitter {
   #onDcep(m: SctpMessage): void {
     const type = dcep.messageType(m.data);
     if (type === dcep.MESSAGE_TYPE.DATA_CHANNEL_OPEN) {
-      const open = dcep.decodeOpen(m.data);
+      let open: dcep.DecodedOpen;
+      try {
+        open = dcep.decodeOpen(m.data);
+      } catch {
+        this.#rejectStream(m.streamId);
+        return;
+      }
+      if (!this.#isValidInboundOpen(m.streamId, open)) {
+        this.#rejectStream(m.streamId);
+        return;
+      }
       // Acknowledge and surface a new inbound channel.
       this.#sctp.sendData(m.streamId, PPID.DCEP, dcep.encodeAck());
+      const reliability = dcep.reliabilityFromOpen(open);
       this.emit('open-request', {
         streamId: m.streamId,
         label: open.label,
@@ -201,6 +253,7 @@ class DataChannelManager extends EventEmitter {
         ordered: !open.unordered,
         channelType: open.channelType,
         reliabilityParameter: open.reliabilityParameter,
+        ...reliability,
       });
     } else if (type === dcep.MESSAGE_TYPE.DATA_CHANNEL_ACK) {
       const entry = this.#channels.get(m.streamId);
@@ -217,8 +270,70 @@ class DataChannelManager extends EventEmitter {
    */
   acceptChannel(channel: RTCDataChannel, info: OpenRequestInfo): void {
     channel.emit(RTCDataChannelEvents.SET_ID, info.streamId);
-    this.#registerChannel(channel, info.streamId, true, { ordered: info.ordered });
-    channel.emit(RTCDataChannelEvents.OPEN);
+    this.#registerChannel(channel, info.streamId, true, {
+      ordered: info.ordered,
+      maxRetransmits: info.maxRetransmits,
+      maxPacketLifeTime: info.maxPacketLifeTime,
+      protocol: info.protocol,
+    });
+    channel.emit(RTCDataChannelEvents.OPEN_SILENT);
+  }
+
+  #isValidInboundOpen(streamId: number, open: dcep.DecodedOpen): boolean {
+    if (this.#channels.has(streamId)) return false;
+    const localParity = this.#isDtlsClient ? 0 : 1;
+    if (streamId % 2 === localParity) return false;
+    if (Buffer.byteLength(open.label, 'utf8') > 65535 ||
+        Buffer.byteLength(open.protocol, 'utf8') > 65535) return false;
+    return !dcep.isPartialReliableChannelType(open.channelType);
+  }
+
+  #rejectStream(streamId: number): void {
+    try {
+      this.#sctp.resetOutgoingStream(streamId);
+    } catch {
+      // The association may not support RE-CONFIG yet or may already be closing.
+      // Invalid DCEP must not be ACKed; dropping is the only remaining local action.
+    }
+  }
+
+  #rejectUnsupportedReliability(init: ChannelInit): void {
+    if (init.maxRetransmits != null || init.maxPacketLifeTime != null) {
+      throw new Error('Partial-reliability data channels are not supported');
+    }
+  }
+
+  #onSctpStreamReset(streamIds: number[]): void {
+    for (const streamId of streamIds) {
+      const entry = this.#channels.get(streamId);
+      if (!entry) continue;
+      if (entry.channel.readyState !== 'closing') {
+        try { this.#sctp.resetOutgoingStream(streamId); } catch { /* best-effort */ }
+      }
+      entry.channel.emit(RTCDataChannelEvents.REMOTE_CLOSE);
+    }
+  }
+
+  #onSctpStreamResetAck(streamIds: number[]): void {
+    for (const streamId of streamIds) {
+      this.#channels.get(streamId)?.channel.emit(RTCDataChannelEvents.FORCE_CLOSE);
+    }
+  }
+
+  #forceCloseAll(): void {
+    for (const entry of [...this.#channels.values()]) {
+      entry.channel.emit(RTCDataChannelEvents.FORCE_CLOSE);
+    }
+    for (const streamId of [...this.#channels.keys()]) {
+      this.#removeChannel(streamId);
+    }
+  }
+
+  #errorAndCloseAll(err: Error): void {
+    for (const entry of [...this.#channels.values()]) {
+      entry.channel.emit('error', err);
+    }
+    this.#forceCloseAll();
   }
 }
 

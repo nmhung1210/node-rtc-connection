@@ -21,6 +21,7 @@ export const CHUNK_TYPE = Object.freeze({
   COOKIE_ECHO: 10,
   COOKIE_ACK: 11,
   SHUTDOWN_COMPLETE: 14,
+  RE_CONFIG: 130,
   FORWARD_TSN: 192, // 0xC0
 });
 
@@ -30,9 +31,16 @@ export const PARAM_TYPE = Object.freeze({
   UNRECOGNIZED_PARAM: 8,
   COOKIE_PRESERVATIVE: 9,
   SUPPORTED_ADDR_TYPES: 11,
+  RECONFIG_OUTGOING_SSN_RESET: 13,
+  RECONFIG_RESPONSE: 16,
   // RFC 8260 / RFC 3758
   FORWARD_TSN_SUPPORTED: 49152, // 0xC000
   SUPPORTED_EXTENSIONS: 32776, // 0x8008
+});
+
+export const RECONFIG_RESULT = Object.freeze({
+  SUCCESS: 1,
+  DENIED: 2,
 });
 
 // Payload Protocol Identifiers used by WebRTC data channels (RFC 8831).
@@ -122,6 +130,18 @@ export interface ParsedSackBody {
   a_rwnd: number;
   gapBlocks: Array<[number, number]>;
   dupTSNs: number[];
+}
+
+export interface OutgoingSsnResetRequestParams {
+  requestSequence: number;
+  responseSequence: number;
+  lastAssignedTsn: number;
+  streamIds: number[];
+}
+
+export interface ReconfigResponseParams {
+  requestSequence: number;
+  result: number;
 }
 
 /** Round a length up to the next 4-byte boundary. */
@@ -347,4 +367,54 @@ export function parseSackBody(body: Buffer): ParsedSackBody {
   const dupTSNs: number[] = [];
   for (let i = 0; i < numDup; i++) { dupTSNs.push(body.readUInt32BE(o)); o += 4; }
   return { cumulativeTSNAck, a_rwnd, gapBlocks, dupTSNs };
+}
+
+export function encodeOutgoingSsnResetRequest({
+  requestSequence,
+  responseSequence,
+  lastAssignedTsn,
+  streamIds,
+}: OutgoingSsnResetRequestParams): Buffer {
+  const value = Buffer.alloc(12 + streamIds.length * 2);
+  value.writeUInt32BE(requestSequence >>> 0, 0);
+  value.writeUInt32BE(responseSequence >>> 0, 4);
+  value.writeUInt32BE(lastAssignedTsn >>> 0, 8);
+  let offset = 12;
+  for (const streamId of streamIds) {
+    value.writeUInt16BE(streamId, offset);
+    offset += 2;
+  }
+  return encodeParam(PARAM_TYPE.RECONFIG_OUTGOING_SSN_RESET, value);
+}
+
+export function parseOutgoingSsnResetRequest(value: Buffer): OutgoingSsnResetRequestParams | null {
+  if (value.length < 12 || value.length % 2 !== 0) return null;
+  const streamIds: number[] = [];
+  for (let offset = 12; offset < value.length; offset += 2) {
+    streamIds.push(value.readUInt16BE(offset));
+  }
+  return {
+    requestSequence: value.readUInt32BE(0),
+    responseSequence: value.readUInt32BE(4),
+    lastAssignedTsn: value.readUInt32BE(8),
+    streamIds,
+  };
+}
+
+export function encodeReconfigResponse({
+  requestSequence,
+  result,
+}: ReconfigResponseParams): Buffer {
+  const value = Buffer.alloc(8);
+  value.writeUInt32BE(requestSequence >>> 0, 0);
+  value.writeUInt32BE(result >>> 0, 4);
+  return encodeParam(PARAM_TYPE.RECONFIG_RESPONSE, value);
+}
+
+export function parseReconfigResponse(value: Buffer): ReconfigResponseParams | null {
+  if (value.length < 8) return null;
+  return {
+    requestSequence: value.readUInt32BE(0),
+    result: value.readUInt32BE(4),
+  };
 }

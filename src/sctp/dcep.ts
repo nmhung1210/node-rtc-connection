@@ -24,6 +24,8 @@ export const CHANNEL_TYPE = Object.freeze({
   PARTIAL_RELIABLE_TIMED_UNORDERED: 0x82,
 });
 
+const VALID_CHANNEL_TYPES = new Set<number>(Object.values(CHANNEL_TYPE));
+
 export interface OpenParams {
   channelType: number;
   priority?: number;
@@ -72,15 +74,41 @@ export function encodeOpen({ channelType, priority = 0, reliabilityParameter = 0
  * @returns {Object}
  */
 export function decodeOpen(buf: Buffer): DecodedOpen {
+  if (buf.length < 12) {
+    throw new Error('DATA_CHANNEL_OPEN is truncated');
+  }
   const channelType = buf.readUInt8(1);
+  if (!VALID_CHANNEL_TYPES.has(channelType)) {
+    throw new Error('Invalid DATA_CHANNEL_OPEN channel type');
+  }
   const priority = buf.readUInt16BE(2);
   const reliabilityParameter = buf.readUInt32BE(4);
   const labelLen = buf.readUInt16BE(8);
   const protoLen = buf.readUInt16BE(10);
+  if (12 + labelLen + protoLen !== buf.length) {
+    throw new Error('DATA_CHANNEL_OPEN label/protocol length does not match message size');
+  }
   const label = buf.slice(12, 12 + labelLen).toString('utf8');
   const protocol = buf.slice(12 + labelLen, 12 + labelLen + protoLen).toString('utf8');
   const unordered = (channelType & 0x80) !== 0;
   return { channelType, priority, reliabilityParameter, label, protocol, unordered };
+}
+
+export function isPartialReliableChannelType(channelType: number): boolean {
+  const baseType = channelType & 0x7f;
+  return baseType === CHANNEL_TYPE.PARTIAL_RELIABLE_REXMIT ||
+    baseType === CHANNEL_TYPE.PARTIAL_RELIABLE_TIMED;
+}
+
+export function reliabilityFromOpen(open: DecodedOpen): { maxRetransmits?: number; maxPacketLifeTime?: number } {
+  const baseType = open.channelType & 0x7f;
+  if (baseType === CHANNEL_TYPE.PARTIAL_RELIABLE_REXMIT) {
+    return { maxRetransmits: open.reliabilityParameter };
+  }
+  if (baseType === CHANNEL_TYPE.PARTIAL_RELIABLE_TIMED) {
+    return { maxPacketLifeTime: open.reliabilityParameter };
+  }
+  return {};
 }
 
 /** Encode a DATA_CHANNEL_ACK message. */

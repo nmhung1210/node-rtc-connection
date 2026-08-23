@@ -34,6 +34,7 @@ const MAX_OOO_CHUNKS = Math.ceil(DEFAULT_RWND / MAX_PAYLOAD);
 const RTO_INITIAL = 500;
 const RTO_MAX = 5000;
 const DATA_MAX_RETRANSMITS = 12;
+const RECONFIG_MAX_RETRANSMITS = 8;
 
 const STATE = Object.freeze({
   CLOSED: 'closed',
@@ -68,6 +69,12 @@ interface SentEntry {
 interface SendDataOptions {
   unordered?: boolean;
   bufferedBytes?: number;
+}
+
+interface PendingStreamReset {
+  streamIds: number[];
+  chunk: Buffer;
+  retransmits: number;
 }
 
 /** In-progress reassembly buffer for a fragmented user message. */
@@ -111,11 +118,17 @@ class SctpAssociation extends EventEmitter {
   #sentQueue: Map<number, SentEntry>; // tsn -> { chunk } awaiting SACK
   #dataTimer: ReturnType<typeof setTimeout> | null;
   #dataRto: number;
+  #nextReconfigRequestSeq: number;
+  #pendingStreamResetRequests: Map<number, PendingStreamReset>;
+  #queuedStreamResetIds: Set<number>;
+  #reconfigTimer: ReturnType<typeof setTimeout> | null;
+  #peerSupportsReconfig: boolean;
 
   // Receive side.
   #peerCumulativeTSN: number | null; // highest contiguous TSN received
   #receivedOutOfOrder: Map<number, C.ParsedDataBody>; // tsn -> dataChunk (gap storage)
   #fragments: Map<string, FragmentBuffer>; // streamId -> array of partial DATA payloads
+  #deferredIncomingResetRequests: C.OutgoingSsnResetRequestParams[];
 
   #initTimer: ReturnType<typeof setTimeout> | null;
 
@@ -142,11 +155,17 @@ class SctpAssociation extends EventEmitter {
     this.#sentQueue = new Map(); // tsn -> { chunk } awaiting SACK
     this.#dataTimer = null;
     this.#dataRto = RTO_INITIAL;
+    this.#nextReconfigRequestSeq = this.#localTSN;
+    this.#pendingStreamResetRequests = new Map();
+    this.#queuedStreamResetIds = new Set();
+    this.#reconfigTimer = null;
+    this.#peerSupportsReconfig = false;
 
     // Receive side.
     this.#peerCumulativeTSN = null; // highest contiguous TSN received
     this.#receivedOutOfOrder = new Map(); // tsn -> dataChunk (gap storage)
     this.#fragments = new Map(); // streamId -> array of partial DATA payloads
+    this.#deferredIncomingResetRequests = [];
 
     this.#initTimer = null;
   }
@@ -213,6 +232,9 @@ class SctpAssociation extends EventEmitter {
       case C.CHUNK_TYPE.SHUTDOWN:
         this.#handleShutdown();
         break;
+      case C.CHUNK_TYPE.RE_CONFIG:
+        this.#handleReconfig(chunk);
+        break;
       default:
         break; // ignore unknown
     }
@@ -221,11 +243,16 @@ class SctpAssociation extends EventEmitter {
   // ---- setup handshake ----------------------------------------------------
 
   #supportedExtParams(): Buffer[] {
-    // Advertise Forward-TSN support (FORWARD_TSN_SUPPORTED) like usrsctp does;
-    // we don't require it but including it improves interop.
+    // Advertise only the SCTP extensions implemented here. In particular, do
+    // not advertise Forward-TSN until PR-SCTP abandon semantics are implemented.
     return [
-      C.encodeParam(C.PARAM_TYPE.FORWARD_TSN_SUPPORTED, Buffer.alloc(0)),
+      C.encodeParam(C.PARAM_TYPE.SUPPORTED_EXTENSIONS, Buffer.from([C.CHUNK_TYPE.RE_CONFIG])),
     ];
+  }
+
+  #paramsSupportExtension(params: C.ParsedParam[], chunkType: number): boolean {
+    const extensions = params.find((param) => param.type === C.PARAM_TYPE.SUPPORTED_EXTENSIONS);
+    return !!extensions && [...extensions.value].includes(chunkType);
   }
 
   #sendInit(): void {
@@ -272,6 +299,7 @@ class SctpAssociation extends EventEmitter {
     const init = C.parseInitBody(chunk.body);
     this.#remoteTag = init.initiateTag;
     this.#peerCumulativeTSN = (init.initialTSN - 1) >>> 0;
+    this.#peerSupportsReconfig = this.#paramsSupportExtension(init.params, C.CHUNK_TYPE.RE_CONFIG);
 
     // State cookie: an opaque blob the peer echoes back. We authenticate it
     // with an HMAC over the parameters we need to resume.
@@ -306,6 +334,7 @@ class SctpAssociation extends EventEmitter {
     const initAck = C.parseInitBody(chunk.body);
     this.#remoteTag = initAck.initiateTag;
     this.#peerCumulativeTSN = (initAck.initialTSN - 1) >>> 0;
+    this.#peerSupportsReconfig = this.#paramsSupportExtension(initAck.params, C.CHUNK_TYPE.RE_CONFIG);
 
     // Find the state cookie and echo it back.
     const cookieParam = initAck.params.find((p) => p.type === C.PARAM_TYPE.STATE_COOKIE);
@@ -436,6 +465,7 @@ class SctpAssociation extends EventEmitter {
     // Always SACK what we've got (delayed-SACK simplified to immediate).
     this.#deliverData(data);
     this.#sendSack();
+    this.#processDeferredIncomingResetRequests();
   }
 
   #deliverData(data: C.ParsedDataBody): void {
@@ -557,6 +587,153 @@ class SctpAssociation extends EventEmitter {
     }
   }
 
+  resetOutgoingStream(streamId: number): void {
+    if (this.state !== STATE.ESTABLISHED) {
+      throw new Error('SCTP association not established');
+    }
+    if (!this.#peerSupportsReconfig) {
+      throw new Error('Peer did not advertise SCTP RE-CONFIG support');
+    }
+    if (!Number.isInteger(streamId) || streamId < 0 || streamId > 65535) {
+      throw new TypeError('streamId must be a 16-bit integer');
+    }
+
+    if (this.#pendingStreamResetRequests.size > 0) {
+      this.#queuedStreamResetIds.add(streamId);
+      return;
+    }
+    this.#sendOutgoingStreamResetRequest([streamId]);
+  }
+
+  #sendOutgoingStreamResetRequest(streamIds: number[]): void {
+    const requestSequence = this.#nextReconfigRequestSeq;
+    this.#nextReconfigRequestSeq = (this.#nextReconfigRequestSeq + 1) >>> 0;
+    const request = C.encodeOutgoingSsnResetRequest({
+      requestSequence,
+      responseSequence: 0,
+      lastAssignedTsn: (this.#localTSN - 1) >>> 0,
+      streamIds,
+    });
+    const reconfig = C.encodeChunk(C.CHUNK_TYPE.RE_CONFIG, 0, request);
+    this.#pendingStreamResetRequests.set(requestSequence, {
+      streamIds,
+      chunk: reconfig,
+      retransmits: 0,
+    });
+    this.#emitPacket(this.#remoteTag, [reconfig]);
+    this.#armReconfigRetransmit();
+  }
+
+  #armReconfigRetransmit(): void {
+    if (this.#reconfigTimer || this.state !== STATE.ESTABLISHED || this.#pendingStreamResetRequests.size === 0) return;
+    this.#reconfigTimer = setTimeout(() => this.#retransmitReconfig(), RTO_INITIAL);
+    if (this.#reconfigTimer.unref) this.#reconfigTimer.unref();
+  }
+
+  #clearReconfigTimer(): void {
+    if (this.#reconfigTimer) {
+      clearTimeout(this.#reconfigTimer);
+      this.#reconfigTimer = null;
+    }
+  }
+
+  #retransmitReconfig(): void {
+    this.#reconfigTimer = null;
+    if (this.state !== STATE.ESTABLISHED || this.#pendingStreamResetRequests.size === 0) return;
+    for (const entry of this.#pendingStreamResetRequests.values()) {
+      if (entry.retransmits >= RECONFIG_MAX_RETRANSMITS) {
+        this.#abort('SCTP RE-CONFIG retransmit limit exceeded');
+        return;
+      }
+      entry.retransmits++;
+      this.#emitPacket(this.#remoteTag, [entry.chunk]);
+    }
+    this.#armReconfigRetransmit();
+  }
+
+  #flushQueuedStreamResetRequests(): void {
+    if (this.#pendingStreamResetRequests.size > 0 || this.#queuedStreamResetIds.size === 0) return;
+    const streamIds = [...this.#queuedStreamResetIds];
+    this.#queuedStreamResetIds.clear();
+    this.#sendOutgoingStreamResetRequest(streamIds);
+  }
+
+  #handleReconfig(chunk: C.ParsedChunk): void {
+    const responseParams: Buffer[] = [];
+    for (const param of C.parseParams(chunk.body)) {
+      if (param.type === C.PARAM_TYPE.RECONFIG_OUTGOING_SSN_RESET) {
+        const request = C.parseOutgoingSsnResetRequest(param.value);
+        if (!request) continue;
+        if (!this.#canProcessIncomingResetRequest(request)) {
+          if (!this.#deferredIncomingResetRequests.some((r) => r.requestSequence === request.requestSequence)) {
+            this.#deferredIncomingResetRequests.push(request);
+          }
+          continue;
+        }
+        responseParams.push(this.#acceptIncomingResetRequest(request));
+      } else if (param.type === C.PARAM_TYPE.RECONFIG_RESPONSE) {
+        const response = C.parseReconfigResponse(param.value);
+        if (!response) continue;
+        const pending = this.#pendingStreamResetRequests.get(response.requestSequence);
+        if (!pending) continue;
+        this.#pendingStreamResetRequests.delete(response.requestSequence);
+        if (response.result === C.RECONFIG_RESULT.SUCCESS) {
+          for (const streamId of pending.streamIds) {
+            this.#nextSSN.set(streamId, 0);
+          }
+          const streamIds = pending.streamIds;
+          this.emit('streamresetack', { streamIds });
+        }
+        if (this.#pendingStreamResetRequests.size === 0) {
+          this.#clearReconfigTimer();
+          this.#flushQueuedStreamResetRequests();
+        }
+      }
+    }
+    if (responseParams.length > 0) {
+      const reconfig = C.encodeChunk(C.CHUNK_TYPE.RE_CONFIG, 0, Buffer.concat(responseParams));
+      this.#emitPacket(this.#remoteTag, [reconfig]);
+    }
+  }
+
+  #canProcessIncomingResetRequest(request: C.OutgoingSsnResetRequestParams): boolean {
+    return this.#peerCumulativeTSN !== null && snLte(request.lastAssignedTsn, this.#peerCumulativeTSN);
+  }
+
+  #acceptIncomingResetRequest(request: C.OutgoingSsnResetRequestParams): Buffer {
+    this.#dropFragmentsForStreams(request.streamIds);
+    this.emit('streamreset', { streamIds: request.streamIds });
+    return C.encodeReconfigResponse({
+      requestSequence: request.requestSequence,
+      result: C.RECONFIG_RESULT.SUCCESS,
+    });
+  }
+
+  #processDeferredIncomingResetRequests(): void {
+    if (this.#deferredIncomingResetRequests.length === 0) return;
+    const responseParams: Buffer[] = [];
+    const remaining: C.OutgoingSsnResetRequestParams[] = [];
+    for (const request of this.#deferredIncomingResetRequests) {
+      if (this.#canProcessIncomingResetRequest(request)) {
+        responseParams.push(this.#acceptIncomingResetRequest(request));
+      } else {
+        remaining.push(request);
+      }
+    }
+    this.#deferredIncomingResetRequests = remaining;
+    if (responseParams.length > 0) {
+      const reconfig = C.encodeChunk(C.CHUNK_TYPE.RE_CONFIG, 0, Buffer.concat(responseParams));
+      this.#emitPacket(this.#remoteTag, [reconfig]);
+    }
+  }
+
+  #dropFragmentsForStreams(streamIds: number[]): void {
+    for (const streamId of streamIds) {
+      this.#fragments.delete(`${streamId}:u`);
+      this.#fragments.delete(`${streamId}:o`);
+    }
+  }
+
   #ackSentTsn(tsn: number, ackedBytesByStream: Map<number, number>): void {
     const entry = this.#sentQueue.get(tsn);
     if (!entry) return;
@@ -598,10 +775,14 @@ class SctpAssociation extends EventEmitter {
    */
   #releaseBuffers(): void {
     this.#clearDataTimer();
+    this.#clearReconfigTimer();
     this.#dataRto = RTO_INITIAL;
     this.#sentQueue.clear();
     this.#receivedOutOfOrder.clear();
     this.#fragments.clear();
+    this.#pendingStreamResetRequests.clear();
+    this.#queuedStreamResetIds.clear();
+    this.#deferredIncomingResetRequests = [];
   }
 
   /** Gracefully close the association. */

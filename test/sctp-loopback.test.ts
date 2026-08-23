@@ -48,6 +48,20 @@ describe('SCTP association', () => {
     assert.strictEqual(server.state, 'established');
   });
 
+  it('advertises RE-CONFIG support without Forward-TSN', async () => {
+    const client = new SctpAssociation({ isClient: true });
+    const firstPacket = new Promise<Buffer>((resolve) => client.once('output', (p: Buffer) => resolve(Buffer.from(p))));
+    client.start();
+    const packet = await firstPacket;
+    const init = C.parseChunks(packet).find((chunk) => chunk.type === C.CHUNK_TYPE.INIT);
+    assert.ok(init);
+    const params = C.parseInitBody(init.body).params;
+    assert.strictEqual(params.some((param) => param.type === C.PARAM_TYPE.FORWARD_TSN_SUPPORTED), false);
+    const extensions = params.find((param) => param.type === C.PARAM_TYPE.SUPPORTED_EXTENSIONS);
+    assert.ok(extensions);
+    assert.ok([...extensions.value].includes(C.CHUNK_TYPE.RE_CONFIG));
+  });
+
   it('delivers a small message', async () => {
     const { client, server } = await establishedPair();
     const gotS = new Promise<any>((r) => server.on('message', r));
