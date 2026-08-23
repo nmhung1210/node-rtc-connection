@@ -61,6 +61,13 @@ export interface SctpMessage {
 interface SentEntry {
   chunk: Buffer;
   retransmits: number;
+  streamId: number;
+  bufferedBytes: number;
+}
+
+interface SendDataOptions {
+  unordered?: boolean;
+  bufferedBytes?: number;
 }
 
 /** In-progress reassembly buffer for a fragmented user message. */
@@ -84,6 +91,7 @@ function snLte(a: number, b: number): boolean {
  * Events:
  *  - 'established'             association is up
  *  - 'message' ({streamId, ppid, data})  a complete user message arrived
+ *  - 'dataacked' ({streamId, bytes})      sent DATA bytes were SACKed
  *  - 'output' (Buffer)         an SCTP packet to hand to DTLS
  *  - 'close'
  */
@@ -346,7 +354,7 @@ class SctpAssociation extends EventEmitter {
    * @param {Object} [opts]
    * @param {boolean} [opts.unordered=false]
    */
-  sendData(streamId: number, ppid: number, data: Buffer, opts: { unordered?: boolean } = {}): void {
+  sendData(streamId: number, ppid: number, data: Buffer, opts: SendDataOptions = {}): void {
     if (this.state !== STATE.ESTABLISHED) {
       throw new Error('SCTP association not established');
     }
@@ -361,10 +369,13 @@ class SctpAssociation extends EventEmitter {
 
     const total = data.length;
     let offset = 0;
+    let bufferedBytesRemaining = opts.bufferedBytes ?? 0;
     const chunks: Buffer[] = [];
     // An empty message still needs one DATA chunk (use EMPTY ppid variants).
     do {
       const slice = data.slice(offset, offset + MAX_PAYLOAD);
+      const bufferedBytes = Math.min(bufferedBytesRemaining, slice.length);
+      bufferedBytesRemaining -= bufferedBytes;
       const beginning = offset === 0;
       const ending = offset + slice.length >= total;
       const tsn = this.#localTSN;
@@ -374,7 +385,7 @@ class SctpAssociation extends EventEmitter {
         unordered, beginning, ending,
       });
       const chunk = C.encodeChunk(C.CHUNK_TYPE.DATA, flags, body);
-      this.#sentQueue.set(tsn, { chunk, retransmits: 0 });
+      this.#sentQueue.set(tsn, { chunk, retransmits: 0, streamId, bufferedBytes });
       chunks.push(chunk);
       offset += slice.length;
     } while (offset < total);
@@ -521,24 +532,40 @@ class SctpAssociation extends EventEmitter {
 
   #handleSack(chunk: C.ParsedChunk): void {
     const sack = C.parseSackBody(chunk.body);
+    const ackedBytesByStream = new Map<number, number>();
     // Remove acknowledged TSNs from the retransmit queue.
     for (const tsn of [...this.#sentQueue.keys()]) {
       if (snLte(tsn, sack.cumulativeTSNAck)) {
-        this.#sentQueue.delete(tsn);
+        this.#ackSentTsn(tsn, ackedBytesByStream);
       }
     }
     // Gap-acked blocks are relative to cumAck; mark those acked too.
     const base = (sack.cumulativeTSNAck + 1) >>> 0;
     for (const [start, end] of sack.gapBlocks) {
       for (let i = start; i <= end; i++) {
-        this.#sentQueue.delete((base + i - 1) >>> 0);
+        this.#ackSentTsn((base + i - 1) >>> 0, ackedBytesByStream);
       }
+    }
+    for (const [streamId, bytes] of ackedBytesByStream) {
+      this.emit('dataacked', { streamId, bytes });
     }
     if (this.#sentQueue.size === 0) {
       this.#clearDataTimer();
       this.#dataRto = RTO_INITIAL;
     } else {
       this.#armDataRetransmit();
+    }
+  }
+
+  #ackSentTsn(tsn: number, ackedBytesByStream: Map<number, number>): void {
+    const entry = this.#sentQueue.get(tsn);
+    if (!entry) return;
+    this.#sentQueue.delete(tsn);
+    if (entry.bufferedBytes > 0) {
+      ackedBytesByStream.set(
+        entry.streamId,
+        (ackedBytesByStream.get(entry.streamId) ?? 0) + entry.bufferedBytes
+      );
     }
   }
 

@@ -137,9 +137,33 @@ export function buildSdp(o: BuildSdpOptions): string {
   lines.push('a=max-message-size:' + maxMessageSize);
 
   for (const c of candidates) {
-    const cstr = c.sdp || c.candidate;
-    if (cstr) lines.push('a=' + (cstr.startsWith('candidate:') ? cstr : 'candidate:' + cstr));
+    const line = candidateAttributeLine(c);
+    if (line) lines.push(line);
   }
+
+  return lines.join('\r\n') + '\r\n';
+}
+
+function candidateAttributeLine(c: CandidateInput): string | null {
+  const cstr = c.sdp || c.candidate;
+  if (!cstr) return null;
+  return 'a=' + (cstr.startsWith('candidate:') ? cstr : 'candidate:' + cstr);
+}
+
+export function withCandidates(
+  sdp: string,
+  candidates: CandidateInput[],
+  includeEndOfCandidates = false
+): string {
+  const lines = sdp.split(/\r?\n/)
+    .filter((line) => line.length > 0)
+    .filter((line) => !line.startsWith('a=candidate:') && line !== 'a=end-of-candidates');
+
+  for (const c of candidates) {
+    const line = candidateAttributeLine(c);
+    if (line && !lines.includes(line)) lines.push(line);
+  }
+  if (includeEndOfCandidates) lines.push('a=end-of-candidates');
 
   return lines.join('\r\n') + '\r\n';
 }

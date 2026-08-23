@@ -8,6 +8,14 @@
  */
 
 import { EventEmitter } from 'events';
+import {
+  addEventTargetListener,
+  dispatchEventTargetListeners,
+  emitWithEventTarget,
+  EventHandler,
+  EventListener,
+  removeEventTargetListener,
+} from '../foundation/EventTargetShim';
 
 /**
  * RTCDataChannelState - Current state of the data channel
@@ -45,6 +53,7 @@ export const RTCDataChannelEvents = Object.freeze({
   OPEN: Symbol('rtcdatachannel:open'),
   SET_ID: Symbol('rtcdatachannel:setId'),
   CLOSE: Symbol('rtcdatachannel:close'),
+  BUFFERED_AMOUNT_DECREASE: Symbol('rtcdatachannel:bufferedAmountDecrease'),
 });
 
 /**
@@ -96,6 +105,13 @@ export interface RTCDataChannelInit {
  * });
  */
 export class RTCDataChannel extends EventEmitter {
+  onbufferedamountlow: EventHandler = null;
+  onclose: EventHandler = null;
+  onclosing: EventHandler = null;
+  onerror: EventHandler = null;
+  onmessage: EventHandler = null;
+  onopen: EventHandler = null;
+
   #label: string;
   #ordered: boolean;
   #maxPacketLifeTime: number | null;
@@ -114,6 +130,7 @@ export class RTCDataChannel extends EventEmitter {
   #onSetId: (id: number) => void;
   #onOpenInternal: () => void;
   #onReceiveInternal: (data: Buffer, isBinary: boolean) => void;
+  #onBufferedAmountDecreaseInternal: (byteLength: number) => void;
 
   /**
    * Create an RTCDataChannel instance.
@@ -153,9 +170,32 @@ export class RTCDataChannel extends EventEmitter {
     this.#onReceiveInternal = (data: Buffer, isBinary: boolean) => {
       this.#receiveMessage(data, isBinary);
     };
+    this.#onBufferedAmountDecreaseInternal = (byteLength: number) => {
+      this.#decreaseBufferedAmount(byteLength);
+    };
     this.on(RTCDataChannelEvents.SET_ID, this.#onSetId);
     this.on(RTCDataChannelEvents.OPEN, this.#onOpenInternal);
     this.on(RTCDataChannelEvents.RECEIVE, this.#onReceiveInternal);
+    this.on(RTCDataChannelEvents.BUFFERED_AMOUNT_DECREASE, this.#onBufferedAmountDecreaseInternal);
+  }
+
+  override emit(eventName: string | symbol, ...args: unknown[]): boolean {
+    return emitWithEventTarget(this, eventName, args, () => super.emit(eventName, ...args));
+  }
+
+  addEventListener(type: string, listener: EventListener | null): void {
+    addEventTargetListener(this, type, listener);
+  }
+
+  removeEventListener(type: string, listener: EventListener | null): void {
+    removeEventTargetListener(this, type, listener);
+  }
+
+  dispatchEvent(event: Record<string, unknown>): boolean {
+    if (typeof event.type !== 'string') {
+      throw new TypeError('event.type must be a string');
+    }
+    return dispatchEventTargetListeners(this, event.type, [event]);
   }
 
   /**
@@ -321,12 +361,10 @@ export class RTCDataChannel extends EventEmitter {
       throw new Error('Data channel not connected to a transport');
     }
 
-    // Update buffered amount, then decrement once the transport has taken it.
+    // SCTP reports the drain later when DATA chunks are acknowledged by SACK.
     this.#bufferedAmount += byteLength;
     try {
       this.emit(RTCDataChannelEvents.SEND, dataToSend, isBinary);
-      this.#bufferedAmount = Math.max(0, this.#bufferedAmount - byteLength);
-      this.#emitBufferedAmountLow();
     } catch (err) {
       this.#bufferedAmount = Math.max(0, this.#bufferedAmount - byteLength);
       this.emit('error', err);
@@ -334,9 +372,13 @@ export class RTCDataChannel extends EventEmitter {
     }
   }
 
-  /** Emit bufferedamountlow if appropriate. */
-  #emitBufferedAmountLow(): void {
-    if (this.#bufferedAmount <= this.#bufferedAmountLowThreshold) {
+  /** Decrease bufferedAmount after SCTP confirms bytes have drained. */
+  #decreaseBufferedAmount(byteLength: number): void {
+    if (byteLength <= 0) return;
+    const previous = this.#bufferedAmount;
+    this.#bufferedAmount = Math.max(0, previous - byteLength);
+    if (previous > this.#bufferedAmountLowThreshold &&
+        this.#bufferedAmount <= this.#bufferedAmountLowThreshold) {
       this.emit('bufferedamountlow');
     }
   }
@@ -389,6 +431,7 @@ export class RTCDataChannel extends EventEmitter {
     this.removeListener(RTCDataChannelEvents.SET_ID, this.#onSetId);
     this.removeListener(RTCDataChannelEvents.OPEN, this.#onOpenInternal);
     this.removeListener(RTCDataChannelEvents.RECEIVE, this.#onReceiveInternal);
+    this.removeListener(RTCDataChannelEvents.BUFFERED_AMOUNT_DECREASE, this.#onBufferedAmountDecreaseInternal);
   }
 
   /**
