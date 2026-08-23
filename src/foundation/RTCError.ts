@@ -1,27 +1,10 @@
 /**
- * @file RTCError - WebRTC-specific error types.
- *
- * Implements the W3C RTCError interface
- * (https://www.w3.org/TR/webrtc/#rtcerror-interface).
- *
- * Provides WebRTC-specific error types extending the standard Error class
- * with additional error detail types and metadata fields.
- *
- * @license MIT
- * @author nmhung1210
+ * @file RTCError - WebRTC-specific DOMException subtype.
  */
 
 'use strict';
 
-/**
- * RTCErrorDetailType enum - Standardized WebRTC error details.
- * Maps to RTCErrorDetailType from the WebRTC spec.
- *
- * @readonly
- * @enum {string}
- */
 const RTCErrorDetailType = Object.freeze({
-  NONE: 'none',
   DATA_CHANNEL_FAILURE: 'data-channel-failure',
   DTLS_FAILURE: 'dtls-failure',
   FINGERPRINT_FAILURE: 'fingerprint-failure',
@@ -29,123 +12,66 @@ const RTCErrorDetailType = Object.freeze({
   SDP_SYNTAX_ERROR: 'sdp-syntax-error',
   HARDWARE_ENCODER_NOT_AVAILABLE: 'hardware-encoder-not-available',
   HARDWARE_ENCODER_ERROR: 'hardware-encoder-error',
-  INVALID_STATE: 'invalid-state',
-  INVALID_MODIFICATION: 'invalid-modification',
-  INVALID_ACCESS_ERROR: 'invalid-access-error',
-  OPERATION_ERROR: 'operation-error',
 } as const);
 
-/**
- * Error detail type string union.
- */
 type RTCErrorDetail = typeof RTCErrorDetailType[keyof typeof RTCErrorDetailType];
 
-/**
- * Error initialization dictionary.
- */
 interface RTCErrorInit {
-  errorDetail?: string;
+  errorDetail: RTCErrorDetail | string;
   sdpLineNumber?: number | null;
-  httpRequestStatusCode?: number | null;
   sctpCauseCode?: number | null;
   receivedAlert?: number | null;
   sentAlert?: number | null;
 }
 
-/**
- * Native WebRTC error object shape.
- */
 interface NativeRTCError {
   error_detail?: string;
   sctp_cause_code?: number;
   message?: string;
 }
 
-/**
- * JSON representation of an RTCError.
- */
 interface RTCErrorJSON {
   name: string;
   message: string;
   errorDetail: string;
   sdpLineNumber?: number;
-  httpRequestStatusCode?: number;
   sctpCauseCode?: number;
   receivedAlert?: number;
   sentAlert?: number;
 }
 
-/**
- * RTCError extends Error with WebRTC-specific error details.
- *
- * @extends Error
- */
-class RTCError extends Error {
-  /** Export error detail types as static property */
+function isRTCErrorDetail(value: string): value is RTCErrorDetail {
+  return (Object.values(RTCErrorDetailType) as string[]).includes(value);
+}
+
+class RTCError extends DOMException {
   static readonly DetailType = RTCErrorDetailType;
 
-  /**
-   * Specific error category.
-   * @private {string}
-   */
-  #errorDetail: string;
-
+  #errorDetail: RTCErrorDetail;
   #sdpLineNumber: number | null;
-  #httpRequestStatusCode: number | null;
   #sctpCauseCode: number | null;
   #receivedAlert: number | null;
   #sentAlert: number | null;
 
-  /**
-   * Creates a new RTCError.
-   *
-   * @param {RTCErrorInit} [init={}] - Error initialization dictionary
-   * @param {string} [init.errorDetail='none'] - Error detail type
-   * @param {number} [init.sdpLineNumber] - SDP line number where error occurred
-   * @param {number} [init.httpRequestStatusCode] - HTTP status code if relevant
-   * @param {number} [init.sctpCauseCode] - SCTP cause code
-   * @param {number} [init.receivedAlert] - TLS alert received
-   * @param {number} [init.sentAlert] - TLS alert sent
-   * @param {string} [message=''] - Error message
-   */
-  constructor(init: RTCErrorInit = {}, message = '') {
-    super(message);
-
-    this.name = 'RTCError';
-
-    // Maintain stack trace in V8
-    if (Error.captureStackTrace) {
-      Error.captureStackTrace(this, RTCError);
+  constructor(init: RTCErrorInit, message = '') {
+    if (!init || typeof init.errorDetail !== 'string') {
+      throw new TypeError('RTCErrorInit.errorDetail is required');
+    }
+    if (!isRTCErrorDetail(init.errorDetail)) {
+      throw new TypeError(`Invalid RTCErrorDetailType: ${init.errorDetail}`);
     }
 
-    // Validate and set errorDetail
-    const errorDetail = init.errorDetail || RTCErrorDetailType.NONE;
-    if (typeof errorDetail !== 'string') {
-      throw new TypeError('errorDetail must be a string');
-    }
+    super(message, 'OperationError');
 
-    this.#errorDetail = errorDetail;
-
-    // Optional numeric fields with validation
+    this.#errorDetail = init.errorDetail;
     this.#sdpLineNumber = this.#validateInteger(init.sdpLineNumber, 'sdpLineNumber');
-    this.#httpRequestStatusCode = this.#validateInteger(init.httpRequestStatusCode, 'httpRequestStatusCode');
-    this.#sctpCauseCode = this.#validateInteger(init.sctpCauseCode, 'sctpCauseCode');
-    this.#receivedAlert = this.#validateUnsignedInteger(init.receivedAlert, 'receivedAlert');
-    this.#sentAlert = this.#validateUnsignedInteger(init.sentAlert, 'sentAlert');
+    this.#sctpCauseCode = this.#validateUnsignedLong(init.sctpCauseCode, 'sctpCauseCode');
+    this.#receivedAlert = this.#validateUnsignedLong(init.receivedAlert, 'receivedAlert');
+    this.#sentAlert = this.#validateUnsignedLong(init.sentAlert, 'sentAlert');
   }
 
-  /**
-   * Validates that a value is an integer or null/undefined.
-   * @private
-   * @param {*} value - Value to validate
-   * @param {string} fieldName - Field name for error messages
-   * @returns {number|null}
-   * @throws {TypeError} If value is not an integer
-   */
   #validateInteger(value: number | null | undefined, fieldName: string): number | null {
-    if (value === undefined || value === null) {
-      return null;
-    }
+    if (value === undefined || value === null) return null;
     const num = Number(value);
     if (!Number.isInteger(num)) {
       throw new TypeError(`${fieldName} must be an integer`);
@@ -153,121 +79,58 @@ class RTCError extends Error {
     return num;
   }
 
-  /**
-   * Validates that a value is an unsigned integer or null/undefined.
-   * @private
-   * @param {*} value - Value to validate
-   * @param {string} fieldName - Field name for error messages
-   * @returns {number|null}
-   * @throws {TypeError} If value is not an unsigned integer
-   */
-  #validateUnsignedInteger(value: number | null | undefined, fieldName: string): number | null {
-    if (value === undefined || value === null) {
-      return null;
-    }
+  #validateUnsignedLong(value: number | null | undefined, fieldName: string): number | null {
+    if (value === undefined || value === null) return null;
     const num = Number(value);
-    if (!Number.isInteger(num) || num < 0) {
-      throw new TypeError(`${fieldName} must be an unsigned integer`);
+    if (!Number.isInteger(num) || num < 0 || num > 0xffffffff) {
+      throw new TypeError(`${fieldName} must be an unsigned long`);
     }
     return num;
   }
 
-  /**
-   * RTCErrorDetailType - specific error category.
-   * @type {string}
-   */
-  get errorDetail(): string {
+  get errorDetail(): RTCErrorDetail {
     return this.#errorDetail;
   }
 
-  /**
-   * SDP line number where the error occurred (if applicable).
-   * @type {number|null}
-   */
   get sdpLineNumber(): number | null {
     return this.#sdpLineNumber;
   }
 
-  /**
-   * HTTP request status code (if applicable).
-   * @type {number|null}
-   */
-  get httpRequestStatusCode(): number | null {
-    return this.#httpRequestStatusCode;
-  }
-
-  /**
-   * SCTP cause code (if applicable).
-   * @type {number|null}
-   */
   get sctpCauseCode(): number | null {
     return this.#sctpCauseCode;
   }
 
-  /**
-   * TLS alert value received (if applicable).
-   * @type {number|null}
-   */
   get receivedAlert(): number | null {
     return this.#receivedAlert;
   }
 
-  /**
-   * TLS alert value sent (if applicable).
-   * @type {number|null}
-   */
   get sentAlert(): number | null {
     return this.#sentAlert;
   }
 
-  /**
-   * Converts error to JSON representation.
-   * @returns {Object} JSON representation of the error
-   */
   toJSON(): RTCErrorJSON {
     const json: RTCErrorJSON = {
       name: this.name,
       message: this.message,
       errorDetail: this.#errorDetail,
     };
-
-    if (this.#sdpLineNumber !== null) {
-      json.sdpLineNumber = this.#sdpLineNumber;
-    }
-    if (this.#httpRequestStatusCode !== null) {
-      json.httpRequestStatusCode = this.#httpRequestStatusCode;
-    }
-    if (this.#sctpCauseCode !== null) {
-      json.sctpCauseCode = this.#sctpCauseCode;
-    }
-    if (this.#receivedAlert !== null) {
-      json.receivedAlert = this.#receivedAlert;
-    }
-    if (this.#sentAlert !== null) {
-      json.sentAlert = this.#sentAlert;
-    }
-
+    if (this.#sdpLineNumber !== null) json.sdpLineNumber = this.#sdpLineNumber;
+    if (this.#sctpCauseCode !== null) json.sctpCauseCode = this.#sctpCauseCode;
+    if (this.#receivedAlert !== null) json.receivedAlert = this.#receivedAlert;
+    if (this.#sentAlert !== null) json.sentAlert = this.#sentAlert;
     return json;
   }
 
-  /**
-   * Creates RTCError from a native WebRTC error object.
-   * @param {Object} nativeError - Native error object
-   * @param {string} [nativeError.error_detail] - Error detail type
-   * @param {number} [nativeError.sctp_cause_code] - SCTP cause code
-   * @param {string} [nativeError.message] - Error message
-   * @returns {RTCError}
-   */
   static fromNative(nativeError: NativeRTCError): RTCError {
-    const init: RTCErrorInit = {
-      errorDetail: nativeError.error_detail || RTCErrorDetailType.NONE,
-    };
-
-    if (nativeError.sctp_cause_code !== undefined) {
-      init.sctpCauseCode = nativeError.sctp_cause_code;
-    }
-
-    return new RTCError(init, nativeError.message || 'Unknown error');
+    const detail = nativeError.error_detail && isRTCErrorDetail(nativeError.error_detail)
+      ? nativeError.error_detail
+      : nativeError.sctp_cause_code !== undefined
+        ? RTCErrorDetailType.SCTP_FAILURE
+        : RTCErrorDetailType.DATA_CHANNEL_FAILURE;
+    return new RTCError({
+      errorDetail: detail,
+      sctpCauseCode: nativeError.sctp_cause_code,
+    }, nativeError.message || 'Unknown error');
   }
 }
 

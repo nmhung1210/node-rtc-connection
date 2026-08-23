@@ -14,8 +14,10 @@ import {
   emitWithEventTarget,
   EventHandler,
   EventListener,
+  EventListenerOptions,
   removeEventTargetListener,
 } from '../foundation/EventTargetShim';
+import { createDOMException } from '../foundation/dom-exception';
 
 /**
  * RTCDataChannelState - Current state of the data channel
@@ -34,16 +36,16 @@ type RTCDataChannelBinaryType = 'arraybuffer' | 'blob';
 
 /**
  * Package-internal events that wire an RTCDataChannel to the SCTP transport.
- * They are keyed by Symbol so they never collide with — or leak into — the
+ * They are keyed by Symbol so they never collide with or leak into the
  * public event surface ('open'/'message'/'close'/'error'/'bufferedamountlow').
  * The SCTP data-channel manager and the channel communicate purely by emitting
- * these on the channel's own EventEmitter:
+ * these through the channel's internal EventEmitter:
  *
- *   - SEND    channel → transport: outbound frame `(data: Buffer, isBinary: boolean)`
- *   - RECEIVE transport → channel: inbound frame  `(data: Buffer, isBinary: boolean)`
- *   - OPEN    transport → channel: transition the channel to 'open'
- *   - SET_ID  transport → channel: assign the SCTP stream id `(id: number)`
- *   - CLOSE   channel → transport: the channel reached 'closed'; the manager
+ *   - SEND    channel -> transport: outbound frame `(data: Buffer, isBinary: boolean)`
+ *   - RECEIVE transport -> channel: inbound frame  `(data: Buffer, isBinary: boolean)`
+ *   - OPEN    transport -> channel: transition the channel to 'open'
+ *   - SET_ID  transport -> channel: assign the SCTP stream id `(id: number)`
+ *   - CLOSE   channel -> transport: the channel reached 'closed'; the manager
  *             drops its entry and detaches its SEND handler so a churned
  *             channel doesn't leak.
  */
@@ -51,17 +53,29 @@ export const RTCDataChannelEvents = Object.freeze({
   SEND: Symbol('rtcdatachannel:send'),
   RECEIVE: Symbol('rtcdatachannel:receive'),
   OPEN: Symbol('rtcdatachannel:open'),
+  OPEN_SILENT: Symbol('rtcdatachannel:openSilent'),
+  FIRE_OPEN: Symbol('rtcdatachannel:fireOpen'),
   SET_ID: Symbol('rtcdatachannel:setId'),
+  SET_MAX_MESSAGE_SIZE: Symbol('rtcdatachannel:setMaxMessageSize'),
+  CLOSE_REQUEST: Symbol('rtcdatachannel:closeRequest'),
+  REMOTE_CLOSE: Symbol('rtcdatachannel:remoteClose'),
+  FORCE_CLOSE: Symbol('rtcdatachannel:forceClose'),
   CLOSE: Symbol('rtcdatachannel:close'),
   BUFFERED_AMOUNT_DECREASE: Symbol('rtcdatachannel:bufferedAmountDecrease'),
 });
+
+const DEFAULT_MAX_MESSAGE_SIZE = 262144;
 
 /**
  * RTCDataChannelInit - Configuration for creating a data channel
  * @typedef {Object} RTCDataChannelInit
  * @property {boolean} [ordered=true] - Whether messages must arrive in order
- * @property {number} [maxPacketLifeTime] - Maximum packet lifetime in milliseconds
- * @property {number} [maxRetransmits] - Maximum number of retransmissions
+ * @property {number} [maxPacketLifeTime] - Partial reliability lifetime in
+ * milliseconds; rejected by RTCPeerConnection until PR-SCTP abandon semantics
+ * are implemented
+ * @property {number} [maxRetransmits] - Partial reliability retransmission
+ * limit; rejected by RTCPeerConnection until PR-SCTP abandon semantics are
+ * implemented
  * @property {string} [protocol=''] - Subprotocol name
  * @property {boolean} [negotiated=false] - Whether channel was negotiated out-of-band
  * @property {number} [id] - Channel ID (required if negotiated is true)
@@ -73,13 +87,15 @@ export interface RTCDataChannelInit {
   protocol?: string;
   negotiated?: boolean;
   id?: number;
+  /** @internal negotiated SCTP max-message-size */
+  maxMessageSize?: number;
 }
 
 /**
  * @class RTCDataChannel
- * @extends EventEmitter
+ * @extends EventTarget
  * @description Represents a bidirectional data channel between peers.
- * Provides reliable or unreliable data transfer with configurable ordering.
+ * Provides reliable data transfer with configurable ordering.
  *
  * Events:
  * - 'open': Fired when the channel opens
@@ -91,8 +107,7 @@ export interface RTCDataChannelInit {
  *
  * @example
  * const dataChannel = peerConnection.createDataChannel('myChannel', {
- *   ordered: true,
- *   maxRetransmits: 3
+ *   ordered: true
  * });
  *
  * dataChannel.on('open', () => {
@@ -104,7 +119,7 @@ export interface RTCDataChannelInit {
  *   console.log('Received:', event.data);
  * });
  */
-export class RTCDataChannel extends EventEmitter {
+export class RTCDataChannel extends EventTarget {
   onbufferedamountlow: EventHandler = null;
   onclose: EventHandler = null;
   onclosing: EventHandler = null;
@@ -112,6 +127,7 @@ export class RTCDataChannel extends EventEmitter {
   onmessage: EventHandler = null;
   onopen: EventHandler = null;
 
+  #emitter: EventEmitter;
   #label: string;
   #ordered: boolean;
   #maxPacketLifeTime: number | null;
@@ -119,6 +135,7 @@ export class RTCDataChannel extends EventEmitter {
   #protocol: string;
   #negotiated: boolean;
   #id: number | null;
+  #maxMessageSize: number;
   #readyState: RTCDataChannelReadyState;
   #bufferedAmount: number;
   #bufferedAmountLowThreshold: number;
@@ -128,9 +145,16 @@ export class RTCDataChannel extends EventEmitter {
   // Internal (Symbol-keyed) transport listeners, retained so they can be
   // detached when the channel closes.
   #onSetId: (id: number) => void;
+  #onSetMaxMessageSize: (size: number) => void;
   #onOpenInternal: () => void;
+  #onOpenSilentInternal: () => void;
+  #onFireOpenInternal: () => void;
   #onReceiveInternal: (data: Buffer, isBinary: boolean) => void;
   #onBufferedAmountDecreaseInternal: (byteLength: number) => void;
+  #onRemoteCloseInternal: () => void;
+  #onForceCloseInternal: () => void;
+  #sendQueue: Promise<void>;
+  #pendingAsyncSends: number;
 
   /**
    * Create an RTCDataChannel instance.
@@ -139,6 +163,7 @@ export class RTCDataChannel extends EventEmitter {
    */
   constructor(label: string, init: RTCDataChannelInit = {}) {
     super();
+    this.#emitter = new EventEmitter();
 
     if (typeof label !== 'string') {
       throw new TypeError('label must be a string');
@@ -147,11 +172,12 @@ export class RTCDataChannel extends EventEmitter {
     // Channel configuration
     this.#label = label;
     this.#ordered = init.ordered !== undefined ? init.ordered : true;
-    this.#maxPacketLifeTime = init.maxPacketLifeTime || null;
-    this.#maxRetransmits = init.maxRetransmits || null;
+    this.#maxPacketLifeTime = init.maxPacketLifeTime ?? null;
+    this.#maxRetransmits = init.maxRetransmits ?? null;
     this.#protocol = init.protocol || '';
     this.#negotiated = init.negotiated || false;
     this.#id = init.id !== undefined ? init.id : null;
+    this.#maxMessageSize = init.maxMessageSize ?? DEFAULT_MAX_MESSAGE_SIZE;
 
     // State
     this.#readyState = RTCDataChannelState.CONNECTING as RTCDataChannelReadyState;
@@ -159,13 +185,27 @@ export class RTCDataChannel extends EventEmitter {
     this.#bufferedAmountLowThreshold = 0;
     this.#binaryType = 'arraybuffer'; // or 'blob'
     this.#connected = false;
+    this.#sendQueue = Promise.resolve();
+    this.#pendingAsyncSends = 0;
 
     // Transport drives the channel via internal (Symbol-keyed) events. Keep
     // references so they can be detached on close (see #teardownInternal).
     this.#onSetId = (id: number) => { this.#id = id; };
+    this.#onSetMaxMessageSize = (size: number) => {
+      this.#maxMessageSize = size;
+    };
     this.#onOpenInternal = () => {
       this.#connected = true;
       this.#setState(RTCDataChannelState.OPEN as RTCDataChannelReadyState);
+    };
+    this.#onOpenSilentInternal = () => {
+      this.#connected = true;
+      this.#readyState = RTCDataChannelState.OPEN as RTCDataChannelReadyState;
+    };
+    this.#onFireOpenInternal = () => {
+      if (this.#readyState === RTCDataChannelState.OPEN) {
+        this.emit('open');
+      }
     };
     this.#onReceiveInternal = (data: Buffer, isBinary: boolean) => {
       this.#receiveMessage(data, isBinary);
@@ -173,25 +213,77 @@ export class RTCDataChannel extends EventEmitter {
     this.#onBufferedAmountDecreaseInternal = (byteLength: number) => {
       this.#decreaseBufferedAmount(byteLength);
     };
+    this.#onRemoteCloseInternal = () => {
+      this.#connected = false;
+      if (this.#readyState !== RTCDataChannelState.CLOSING &&
+          this.#readyState !== RTCDataChannelState.CLOSED) {
+        this.#setState(RTCDataChannelState.CLOSING as RTCDataChannelReadyState);
+      }
+      setImmediate(() => {
+        if (this.#readyState === RTCDataChannelState.CLOSING) {
+          this.#setState(RTCDataChannelState.CLOSED as RTCDataChannelReadyState);
+        }
+      });
+    };
+    this.#onForceCloseInternal = () => {
+      this.#connected = false;
+      if (this.#readyState !== RTCDataChannelState.CLOSED) {
+        this.#setState(RTCDataChannelState.CLOSED as RTCDataChannelReadyState);
+      }
+    };
     this.on(RTCDataChannelEvents.SET_ID, this.#onSetId);
+    this.on(RTCDataChannelEvents.SET_MAX_MESSAGE_SIZE, this.#onSetMaxMessageSize);
     this.on(RTCDataChannelEvents.OPEN, this.#onOpenInternal);
+    this.on(RTCDataChannelEvents.OPEN_SILENT, this.#onOpenSilentInternal);
+    this.on(RTCDataChannelEvents.FIRE_OPEN, this.#onFireOpenInternal);
     this.on(RTCDataChannelEvents.RECEIVE, this.#onReceiveInternal);
     this.on(RTCDataChannelEvents.BUFFERED_AMOUNT_DECREASE, this.#onBufferedAmountDecreaseInternal);
+    this.on(RTCDataChannelEvents.REMOTE_CLOSE, this.#onRemoteCloseInternal);
+    this.on(RTCDataChannelEvents.FORCE_CLOSE, this.#onForceCloseInternal);
   }
 
-  override emit(eventName: string | symbol, ...args: unknown[]): boolean {
-    return emitWithEventTarget(this, eventName, args, () => super.emit(eventName, ...args));
+  on(eventName: string | symbol, listener: (...args: any[]) => void): this {
+    this.#emitter.on(eventName, listener);
+    return this;
   }
 
-  addEventListener(type: string, listener: EventListener | null): void {
-    addEventTargetListener(this, type, listener);
+  once(eventName: string | symbol, listener: (...args: any[]) => void): this {
+    this.#emitter.once(eventName, listener);
+    return this;
   }
 
-  removeEventListener(type: string, listener: EventListener | null): void {
-    removeEventTargetListener(this, type, listener);
+  off(eventName: string | symbol, listener: (...args: any[]) => void): this {
+    this.#emitter.off(eventName, listener);
+    return this;
   }
 
-  dispatchEvent(event: Record<string, unknown>): boolean {
+  removeListener(eventName: string | symbol, listener: (...args: any[]) => void): this {
+    this.#emitter.removeListener(eventName, listener);
+    return this;
+  }
+
+  removeAllListeners(eventName?: string | symbol): this {
+    this.#emitter.removeAllListeners(eventName);
+    return this;
+  }
+
+  listenerCount(eventName: string | symbol): number {
+    return this.#emitter.listenerCount(eventName);
+  }
+
+  emit(eventName: string | symbol, ...args: unknown[]): boolean {
+    return emitWithEventTarget(this, eventName, args, () => this.#emitter.emit(eventName, ...args));
+  }
+
+  override addEventListener(type: string, listener: EventListener | null, options?: EventListenerOptions): void {
+    addEventTargetListener(this, type, listener, options);
+  }
+
+  override removeEventListener(type: string, listener: EventListener | null, options?: EventListenerOptions): void {
+    removeEventTargetListener(this, type, listener, options);
+  }
+
+  override dispatchEvent(event: Event): boolean {
     if (typeof event.type !== 'string') {
       throw new TypeError('event.type must be a string');
     }
@@ -322,9 +414,9 @@ export class RTCDataChannel extends EventEmitter {
    * @param {string|ArrayBuffer|ArrayBufferView|Blob} data - Data to send
    * @throws {Error} If channel is not open or data is invalid
    */
-  send(data: string | ArrayBuffer | ArrayBufferView | Buffer): void {
+  send(data: string | ArrayBuffer | ArrayBufferView | Buffer | Blob): void {
     if (this.#readyState !== RTCDataChannelState.OPEN) {
-      throw new Error('RTCDataChannel.readyState is not "open"');
+      throw createDOMException('RTCDataChannel.readyState is not "open"', 'InvalidStateError');
     }
 
     let dataToSend: Buffer;
@@ -347,28 +439,71 @@ export class RTCDataChannel extends EventEmitter {
       dataToSend = data as Buffer;
       byteLength = (data as Buffer).length;
       isBinary = true;
-    } else if (data && typeof (data as { arrayBuffer?: unknown }).arrayBuffer === 'function') {
-      // Blob-like object
-      throw new Error('Blob sending not yet implemented');
+    } else if (typeof Blob !== 'undefined' && data instanceof Blob) {
+      byteLength = data.size;
+      this.#validateMessageSize(byteLength);
+      if (!this.#connected) {
+        throw createDOMException('Data channel not connected to a transport', 'OperationError');
+      }
+      this.#bufferedAmount += byteLength;
+      this.#enqueueAsyncSend(async () => {
+        const arrayBuffer = await data.arrayBuffer().catch((err) => {
+          this.#bufferedAmount = Math.max(0, this.#bufferedAmount - byteLength);
+          throw err;
+        });
+        this.#emitQueuedSend(Buffer.from(arrayBuffer), true, byteLength);
+      });
+      return;
     } else {
       throw new TypeError('Invalid data type');
     }
 
-    // Emit the outbound frame for the transport to carry. The isBinary flag
-    // lets the peer reconstruct the right JS type; binary is transmitted as raw
-    // bytes (no JSON), avoiding corruption of Buffer/ArrayBuffer payloads.
+    this.#validateMessageSize(byteLength);
+
     if (!this.#connected) {
-      throw new Error('Data channel not connected to a transport');
+      throw createDOMException('Data channel not connected to a transport', 'OperationError');
     }
 
     // SCTP reports the drain later when DATA chunks are acknowledged by SACK.
     this.#bufferedAmount += byteLength;
+    if (this.#pendingAsyncSends > 0) {
+      this.#enqueueAsyncSend(() => {
+        this.#emitQueuedSend(dataToSend, isBinary, byteLength);
+      });
+      return;
+    }
+    this.#emitQueuedSend(dataToSend, isBinary, byteLength);
+  }
+
+  #enqueueAsyncSend(task: () => void | Promise<void>): void {
+    this.#pendingAsyncSends++;
+    this.#sendQueue = this.#sendQueue
+      .then(task)
+      .catch((err) => {
+        this.emit('error', err);
+      })
+      .finally(() => {
+        this.#pendingAsyncSends--;
+      });
+  }
+
+  #emitQueuedSend(dataToSend: Buffer, isBinary: boolean, byteLength: number): void {
+    if (!this.#connected) {
+      this.#bufferedAmount = Math.max(0, this.#bufferedAmount - byteLength);
+      throw createDOMException('Data channel not connected to a transport', 'OperationError');
+    }
     try {
       this.emit(RTCDataChannelEvents.SEND, dataToSend, isBinary);
     } catch (err) {
       this.#bufferedAmount = Math.max(0, this.#bufferedAmount - byteLength);
       this.emit('error', err);
       throw err;
+    }
+  }
+
+  #validateMessageSize(byteLength: number): void {
+    if (this.#maxMessageSize > 0 && byteLength > this.#maxMessageSize) {
+      throw new TypeError('Message size exceeds negotiated SCTP max-message-size');
     }
   }
 
@@ -393,13 +528,15 @@ export class RTCDataChannel extends EventEmitter {
     }
 
     this.#setState(RTCDataChannelState.CLOSING as RTCDataChannelReadyState);
-
-    // Transition to closed asynchronously
-    setImmediate(() => {
-      if (this.#readyState === RTCDataChannelState.CLOSING) {
-        this.#setState(RTCDataChannelState.CLOSED as RTCDataChannelReadyState);
-      }
-    });
+    if (this.#connected && this.listenerCount(RTCDataChannelEvents.CLOSE_REQUEST) > 0) {
+      this.emit(RTCDataChannelEvents.CLOSE_REQUEST);
+    } else {
+      setImmediate(() => {
+        if (this.#readyState === RTCDataChannelState.CLOSING) {
+          this.#setState(RTCDataChannelState.CLOSED as RTCDataChannelReadyState);
+        }
+      });
+    }
   }
 
   /** Set the channel state and emit the matching lifecycle event. */
@@ -429,9 +566,14 @@ export class RTCDataChannel extends EventEmitter {
   /** Detach the internal (Symbol-keyed) transport listeners. */
   #teardownInternal(): void {
     this.removeListener(RTCDataChannelEvents.SET_ID, this.#onSetId);
+    this.removeListener(RTCDataChannelEvents.SET_MAX_MESSAGE_SIZE, this.#onSetMaxMessageSize);
     this.removeListener(RTCDataChannelEvents.OPEN, this.#onOpenInternal);
+    this.removeListener(RTCDataChannelEvents.OPEN_SILENT, this.#onOpenSilentInternal);
+    this.removeListener(RTCDataChannelEvents.FIRE_OPEN, this.#onFireOpenInternal);
     this.removeListener(RTCDataChannelEvents.RECEIVE, this.#onReceiveInternal);
     this.removeListener(RTCDataChannelEvents.BUFFERED_AMOUNT_DECREASE, this.#onBufferedAmountDecreaseInternal);
+    this.removeListener(RTCDataChannelEvents.REMOTE_CLOSE, this.#onRemoteCloseInternal);
+    this.removeListener(RTCDataChannelEvents.FORCE_CLOSE, this.#onForceCloseInternal);
   }
 
   /**
@@ -439,17 +581,19 @@ export class RTCDataChannel extends EventEmitter {
    *
    * Mirrors the browser RTCDataChannel: text frames surface as a string;
    * binary frames surface as an ArrayBuffer (binaryType 'arraybuffer') or a
-   * Node Buffer (binaryType 'blob', which we approximate with Buffer since
-   * Node has no Blob in older runtimes).
+   * Blob (binaryType 'blob').
    */
   #receiveMessage(data: Buffer, isBinary: boolean): void {
-    let payload: string | ArrayBuffer | Buffer;
+    if (this.#readyState !== RTCDataChannelState.OPEN) return;
+    let payload: string | ArrayBuffer | Blob;
     if (!isBinary) {
       payload = data.toString('utf8');
     } else if (this.#binaryType === 'arraybuffer') {
       payload = (data.buffer as ArrayBuffer).slice(data.byteOffset, data.byteOffset + data.byteLength);
     } else {
-      payload = data;
+      const copy = new Uint8Array(data.byteLength);
+      copy.set(data);
+      payload = new Blob([copy.buffer]);
     }
     this.emit('message', { data: payload });
   }

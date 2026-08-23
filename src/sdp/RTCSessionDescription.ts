@@ -25,7 +25,7 @@ export const RTCSdpType: Readonly<Record<string, string>> = Object.freeze({
  * Session description init object.
  */
 export interface RTCSessionDescriptionInit {
-  type?: string;
+  type: string;
   sdp?: string;
 }
 
@@ -33,8 +33,8 @@ export interface RTCSessionDescriptionInit {
  * JSON representation of an RTCSessionDescription.
  */
 export interface RTCSessionDescriptionJSON {
-  type: string | null;
-  sdp: string | null;
+  type: string;
+  sdp: string;
 }
 
 /**
@@ -48,8 +48,8 @@ export interface RTCSessionDescriptionJSON {
  * });
  */
 export class RTCSessionDescription {
-  #type: string | null;
-  #sdp: string | null;
+  #type: string;
+  #sdp: string;
 
   /**
    * Create an RTCSessionDescription instance.
@@ -57,12 +57,15 @@ export class RTCSessionDescription {
    * @param {string} [init.type] - SDP type (offer/answer/pranswer/rollback)
    * @param {string} [init.sdp] - SDP string
    */
-  constructor(init: RTCSessionDescriptionInit = {}) {
-    this.#type = init.type || null;
-    this.#sdp = init.sdp || null;
+  constructor(init: RTCSessionDescriptionInit) {
+    if (!init || !init.type) {
+      throw new TypeError('RTCSessionDescriptionInit.type is required');
+    }
+    this.#type = init.type;
+    this.#sdp = init.sdp ?? '';
 
     // Validate type if provided
-    if (this.#type && !Object.values(RTCSdpType).includes(this.#type)) {
+    if (!Object.values(RTCSdpType).includes(this.#type)) {
       throw new TypeError(`Invalid SDP type: ${this.#type}`);
     }
   }
@@ -71,35 +74,16 @@ export class RTCSessionDescription {
    * Get the SDP type.
    * @returns {string|null} SDP type
    */
-  get type(): string | null {
+  get type(): string {
     return this.#type;
-  }
-
-  /**
-   * Set the SDP type.
-   * @param {string} value - SDP type
-   */
-  set type(value: string | null) {
-    if (value && !Object.values(RTCSdpType).includes(value)) {
-      throw new TypeError(`Invalid SDP type: ${value}`);
-    }
-    this.#type = value;
   }
 
   /**
    * Get the SDP string.
    * @returns {string|null} SDP string
    */
-  get sdp(): string | null {
+  get sdp(): string {
     return this.#sdp;
-  }
-
-  /**
-   * Set the SDP string.
-   * @param {string} value - SDP string
-   */
-  set sdp(value: string | null) {
-    this.#sdp = value;
   }
 
   /**

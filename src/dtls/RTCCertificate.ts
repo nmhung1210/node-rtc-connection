@@ -29,6 +29,10 @@ interface GenerateCertificateOptions {
   days?: number;
   /** Hash algorithm */
   hash?: string;
+  /** Key type */
+  keyType?: 'ECDSA' | 'RSA';
+  /** RSA modulus length in bits */
+  rsaModulusLength?: number;
 }
 
 /** Internal certificate data held by an {@link RTCCertificate}. */
@@ -44,18 +48,23 @@ interface CertData {
 interface RTCGenerateCertificateOptions {
   /** Common name for the certificate */
   name?: string;
-  /** Expiration time in ms (default: 30 days from now) */
+  /** Validity duration in ms (default: 30 days, capped at 365 days) */
   expires?: number;
   /** Days until expiration */
   days?: number;
   /** Hash algorithm */
   hash?: string;
+  /** Key type */
+  keyType?: 'ECDSA' | 'RSA';
+  /** RSA modulus length in bits */
+  rsaModulusLength?: number;
 }
 
 /** Key parameters accepted by {@link RTCCertificate.isSupportedKeyParams}. */
 interface RTCCertificateKeyParams {
   type: string;
   rsaModulusLength?: number;
+  publicExponent?: Uint8Array | number[];
   namedCurve?: string;
 }
 
@@ -79,16 +88,18 @@ interface RTCCertificatePEM {
 function generateSelfSignedCertificate(
   options: GenerateCertificateOptions = {}
 ): CertData {
-  const { name, days = 30 } = options;
+  const { name, days = 30, keyType = 'ECDSA', rsaModulusLength = 2048 } = options;
 
   const { certDer, privateKey, publicKey, notAfter } = x509.generateSelfSigned({
     commonName: name,
     days,
+    keyType,
+    rsaModulusLength,
   });
 
   return {
     certDer, // Buffer, DER-encoded X.509 certificate
-    privateKey, // crypto.KeyObject (EC P-256)
+    privateKey, // crypto.KeyObject
     publicKey, // crypto.KeyObject
     expires: notAfter.getTime(),
     hash: 'sha256',
@@ -125,7 +136,7 @@ function calculateFingerprint(
  * // Generate with custom expiration
  * const cert = await RTCCertificate.generateCertificate({
  *   name: 'my-peer',
- *   expires: Date.now() + (90 * 24 * 60 * 60 * 1000) // 90 days
+ *   expires: 90 * 24 * 60 * 60 * 1000 // 90-day duration
  * });
  */
 class RTCCertificate {
@@ -202,6 +213,14 @@ class RTCCertificate {
   }
 
   /**
+   * Get the private key algorithm used by this certificate.
+   * @internal
+   */
+  getKeyType(): string | undefined {
+    return this.getPrivateKeyObject().asymmetricKeyType;
+  }
+
+  /**
    * Coerce a stored key (KeyObject or PEM string) into a KeyObject.
    * @private
    */
@@ -273,7 +292,7 @@ class RTCCertificate {
    * @example
    * const cert = await RTCCertificate.generateCertificate({
    *   name: 'my-app',
-   *   expires: Date.now() + (90 * 24 * 60 * 60 * 1000) // 90 days
+   *   expires: 90 * 24 * 60 * 60 * 1000 // 90-day duration
    * });
    */
   static async generateCertificate(
@@ -281,13 +300,25 @@ class RTCCertificate {
   ): Promise<RTCCertificate> {
     return new Promise((resolve, reject) => {
       try {
-        // Calculate expiration
-        let expires: number;
-        if (options.expires) {
-          expires = options.expires;
+        const dayMs = 24 * 60 * 60 * 1000;
+        const maxDuration = 365 * dayMs;
+        let duration: number;
+        if (options.expires !== undefined) {
+          duration = Number(options.expires);
         } else {
-          const days = options.days || 30;
-          expires = Date.now() + (days * 24 * 60 * 60 * 1000);
+          duration = (options.days ?? 30) * dayMs;
+        }
+        if (!Number.isFinite(duration) || duration < 0) {
+          throw new TypeError('expires must be a non-negative finite duration');
+        }
+        duration = Math.min(duration, maxDuration);
+        const expires = Date.now() + duration;
+        const keyType = options.keyType || 'ECDSA';
+        if (keyType !== 'ECDSA' && keyType !== 'RSA') {
+          throw new TypeError('keyType must be "ECDSA" or "RSA"');
+        }
+        if (keyType === 'RSA' && (options.rsaModulusLength ?? 2048) !== 2048) {
+          throw new TypeError('RSA certificates require a 2048-bit modulus');
         }
 
         // Generate certificate in next tick to avoid blocking
@@ -295,8 +326,10 @@ class RTCCertificate {
           try {
             const certData = generateSelfSignedCertificate({
               name: options.name || 'webrtc',
-              days: Math.ceil((expires - Date.now()) / (24 * 60 * 60 * 1000)),
-              hash: options.hash || 'sha256'
+              days: Math.max(1, Math.ceil(duration / dayMs)),
+              hash: options.hash || 'sha256',
+              keyType,
+              rsaModulusLength: options.rsaModulusLength || 2048,
             });
 
             certData.expires = expires;
@@ -366,26 +399,28 @@ class RTCCertificate {
 
   /**
    * Check if key parameters are supported.
-   * Currently supports RSA with 1024-4096 bits and ECDSA.
+   * Supports the W3C-required ECDSA P-256 and RSA-2048 key parameters.
    *
    * @param keyParams - Key parameters
    * @returns True if supported, false otherwise
    */
   static isSupportedKeyParams(keyParams: RTCCertificateKeyParams): boolean {
-    if (!keyParams || typeof keyParams !== 'object') {
+    if (!keyParams || typeof keyParams !== 'object' || typeof keyParams.type !== 'string') {
       return false;
     }
 
-    if (keyParams.type === 'RSA') {
-      const modulusLength = keyParams.rsaModulusLength || 2048;
-      // Support 1024 to 4096 bits
-      return modulusLength >= 1024 && modulusLength <= 4096;
+    const type = keyParams.type.toUpperCase();
+    if (type === 'RSA' || type === 'RSASSA-PKCS1-V1_5') {
+      const modulusLength = keyParams.rsaModulusLength ?? 2048;
+      const exponent = keyParams.publicExponent;
+      const exponentOk = exponent === undefined ||
+        (Array.isArray(exponent) && exponent.length === 3 && exponent[0] === 1 && exponent[1] === 0 && exponent[2] === 1) ||
+        (exponent instanceof Uint8Array && exponent.length === 3 && exponent[0] === 1 && exponent[1] === 0 && exponent[2] === 1);
+      return modulusLength === 2048 && exponentOk;
     }
 
-    if (keyParams.type === 'ECDSA') {
-      // Support common ECDSA curves
-      const curve = keyParams.namedCurve;
-      return ['P-256', 'P-384', 'P-521'].includes(curve as string);
+    if (type === 'ECDSA') {
+      return keyParams.namedCurve === 'P-256';
     }
 
     return false;

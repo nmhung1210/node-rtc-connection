@@ -37,6 +37,20 @@ describe('Data Channel transport contract', () => {
     assert.strictEqual(sent[0]!.isBinary, true);
   });
 
+  it('emits SEND with isBinary=true for Blob data', async () => {
+    const channel = new RTCDataChannel('test');
+    const sent: Array<{ data: Buffer; isBinary: boolean }> = [];
+    channel.on(RTCDataChannelEvents.SEND, (data: Buffer, isBinary: boolean) => { sent.push({ data, isBinary }); });
+    channel.emit(RTCDataChannelEvents.OPEN);
+
+    channel.send(new Blob([Uint8Array.from([4, 5, 6])]));
+    await new Promise((resolve) => setImmediate(resolve));
+
+    assert.strictEqual(sent.length, 1);
+    assert.deepStrictEqual([...sent[0]!.data], [4, 5, 6]);
+    assert.strictEqual(sent[0]!.isBinary, true);
+  });
+
   it('throws if send() is called while not open', () => {
     const channel = new RTCDataChannel('test');
     channel.on(RTCDataChannelEvents.SEND, () => {});
@@ -84,5 +98,30 @@ describe('Data Channel transport contract', () => {
     assert.strictEqual(channel.id, 7);
     assert.strictEqual(channel.readyState, 'open');
     assert.strictEqual(opened, true);
+  });
+
+  it('is an EventTarget and preserves once listeners re-added during dispatch', () => {
+    const channel = new RTCDataChannel('test');
+    const calls: string[] = [];
+    const listener = () => {
+      calls.push('listener');
+      channel.addEventListener('open', listener, { once: true });
+    };
+
+    assert.strictEqual(channel instanceof EventTarget, true);
+    channel.addEventListener('open', listener, { once: true });
+    channel.emit(RTCDataChannelEvents.OPEN);
+    channel.emit(RTCDataChannelEvents.FIRE_OPEN);
+
+    assert.deepStrictEqual(calls, ['listener', 'listener']);
+  });
+
+  it('throws TypeError when a message exceeds max-message-size', () => {
+    const channel = new RTCDataChannel('test', { maxMessageSize: 3 });
+    channel.on(RTCDataChannelEvents.SEND, () => {});
+    channel.emit(RTCDataChannelEvents.OPEN);
+
+    assert.throws(() => channel.send('abcd'), TypeError);
+    assert.doesNotThrow(() => channel.send('abc'));
   });
 });

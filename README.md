@@ -18,11 +18,33 @@ ships type declarations.
 - ✅ **Real protocols, not stubs**: Genuine DTLS 1.2 handshake + SCTP association over UDP
 - ✅ **ICE** (RFC 8445): connectivity checks with MESSAGE-INTEGRITY, host/srflx/relay candidates
 - ✅ **STUN/TURN** (RFC 5389/5766): NAT traversal and relay for restrictive networks, including encrypted `turns:` (TURN-over-DTLS and TURN-over-TLS)
-- ✅ **DTLS 1.2** (RFC 6347): `ECDHE_ECDSA_AES128_GCM`, mutual auth, self-signed ECDSA certs
+- ✅ **DTLS 1.2** (RFC 6347): `ECDHE_ECDSA_AES128_GCM`, mutual auth, self-signed ECDSA P-256 certs
 - ✅ **SCTP + DCEP** (RFC 8831/8832): ordered/unordered data channels, string + binary
 - ✅ **W3C API**: familiar `RTCPeerConnection` / `RTCDataChannel` surface,
-  including `on...` handlers and `addEventListener`
+  including `EventTarget`, `on...` handlers, `addEventListener`, and DOM-style errors
 - ✅ **Pure Node.js, no native deps**; CommonJS + ESM bundles with TypeScript types
+
+## Connection Flow
+
+```mermaid
+flowchart TD
+  app["Application code"] --> offerer["Offerer RTCPeerConnection"]
+  app --> answerer["Answerer RTCPeerConnection"]
+  offerer -->|createDataChannel| localChannel["Local RTCDataChannel"]
+  offerer -->|createOffer + setLocalDescription| gatherOffer["ICE gathering"]
+  gatherOffer -->|offer SDP + candidates| signaling["Your signaling channel"]
+  signaling -->|setRemoteDescription + addIceCandidate| answerer
+  answerer -->|createAnswer + setLocalDescription| gatherAnswer["ICE gathering"]
+  gatherAnswer -->|answer SDP + candidates| signaling
+  signaling -->|setRemoteDescription + addIceCandidate| offerer
+  offerer --> checks["ICE connectivity checks"]
+  answerer --> checks
+  checks --> dtls["DTLS 1.2 handshake<br/>fingerprint verified"]
+  dtls --> sctp["SCTP association"]
+  sctp --> dcep["DCEP channel open"]
+  dcep --> open["RTCDataChannel open"]
+  open --> messages["string / binary / Blob messages"]
+```
 
 ## Installation
 
@@ -75,11 +97,11 @@ pc2.on('datachannel', (event) => {
 
 // Exchange ICE candidates
 pc1.on('icecandidate', (e) => {
-  if (e.candidate) pc2.addIceCandidate(e.candidate);
+  if (e.candidate) pc2.addIceCandidate(e.candidate).catch(() => {});
 });
 
 pc2.on('icecandidate', (e) => {
-  if (e.candidate) pc1.addIceCandidate(e.candidate);
+  if (e.candidate) pc1.addIceCandidate(e.candidate).catch(() => {});
 });
 
 // Signaling (offer/answer exchange)
@@ -87,11 +109,11 @@ async function connect() {
   const offer = await pc1.createOffer();
   await pc1.setLocalDescription(offer);
   
-  await pc2.setRemoteDescription(offer);
+  await pc2.setRemoteDescription(pc1.localDescription);
   const answer = await pc2.createAnswer();
   await pc2.setLocalDescription(answer);
   
-  await pc1.setRemoteDescription(answer);
+  await pc1.setRemoteDescription(pc2.localDescription);
 }
 
 connect();
@@ -270,12 +292,11 @@ undeliverable message queued forever.
 // Create data channel with options
 const channel = pc.createDataChannel('myChannel', {
   ordered: true,           // Guarantee message order
-  maxRetransmits: 3,       // Advertised partial-reliability preference
-  maxPacketLifeTime: 3000, // Advertised packet lifetime preference
   protocol: 'custom',      // Sub-protocol
-  negotiated: false,       // Manual negotiation
-  id: 0                    // Channel ID (if negotiated)
+  negotiated: false        // Set true only for out-of-band negotiation
 });
+
+channel.binaryType = 'arraybuffer'; // or 'blob' for received binary frames
 
 // Events
 channel.on('open', () => {
@@ -296,15 +317,60 @@ channel.on('message', (event) => {
 
 // Send data
 channel.send('Hello World');
+channel.send(new Uint8Array([1, 2, 3, 4]));
 channel.send(Buffer.from([1, 2, 3, 4])); // Binary data
+channel.send(new Blob([Uint8Array.from([1, 2, 3, 4])]));
 
 // Close channel
 channel.close();
 ```
 
-`maxRetransmits` and `maxPacketLifeTime` are signaled during DCEP channel setup,
-but full PR-SCTP abandon / FORWARD-TSN behavior is still limited. Reliable
-channels use SCTP retransmission until the peer acknowledges DATA chunks.
+Partial reliability options (`maxRetransmits` and `maxPacketLifeTime`) are
+currently rejected because PR-SCTP abandon / FORWARD-TSN behavior is not
+implemented. Reliable channels use SCTP retransmission until the peer
+acknowledges DATA chunks.
+
+## W3C Compatibility Notes
+
+This package targets browser-compatible WebRTC data channels. It does not
+implement media tracks, transceivers, RTP senders/receivers, or the WebRTC stats
+API.
+
+Implemented W3C-facing behavior includes:
+
+- `RTCPeerConnection` and `RTCDataChannel` extend native `EventTarget`.
+  Node-style `on()`, `once()`, `off()`, `removeListener()`, `listenerCount()`,
+  and `emit()` are retained for existing users.
+- `addEventListener()` supports `once`, `capture`, and `signal` options for
+  public peer-connection and data-channel events.
+- `setLocalDescription()` and `setRemoteDescription()` maintain separate
+  current and pending local/remote descriptions. `localDescription` and
+  `remoteDescription` return the pending description when one exists, matching
+  browser behavior.
+- Offer/answer/pranswer/rollback signaling transitions are validated, and a
+  remote offer applied during local-offer glare performs the W3C implicit
+  rollback path.
+- `canTrickleIceCandidates` is `null` until a remote description is applied,
+  then reflects whether the remote SDP advertises trickle ICE.
+- `addIceCandidate()` accepts `null` or an empty candidate as
+  end-of-candidates, validates candidate targets against the active remote SDP
+  (including pending remote SDP), gives `sdpMid` precedence over
+  `sdpMLineIndex`, checks `usernameFragment` against the current/pending remote
+  generation, and appends valid candidates to the matching remote SDP.
+- `RTCSessionDescription` requires `type`, defaults missing `sdp` to `''`, and
+  serializes with non-null `type` and `sdp` fields.
+- `RTCIceCandidate` accepts missing or null `sdpMid`/`sdpMLineIndex` at
+  construction time. Non-empty targetless candidates are rejected by
+  `addIceCandidate()`, where the W3C validation order applies.
+- `RTCDataChannel` supports text, `ArrayBuffer`, typed arrays, Node `Buffer`,
+  and `Blob` sends. Received binary data is delivered as `ArrayBuffer` or
+  `Blob` according to `binaryType`.
+- `RTCError` extends `DOMException` with `name === 'OperationError'` and the
+  W3C `errorDetail` values.
+- `RTCPeerConnection.generateCertificate()` accepts the W3C-required ECDSA
+  P-256 and RSA-2048 algorithm identifiers. The DTLS transport currently
+  negotiates only the ECDSA P-256 cipher suite, so configured RSA certificates
+  are rejected for transport use.
 
 ## RTCPeerConnection Events
 
@@ -364,7 +430,7 @@ pc.addEventListener('datachannel', (event) => {
   event.channel.onmessage = (messageEvent) => {
     console.log(messageEvent.data);
   };
-});
+}, { once: true });
 ```
 
 ## Complete Example: Two-Peer Communication
@@ -385,11 +451,11 @@ async function createPeerConnection() {
 
   // Exchange ICE candidates
   offerer.on('icecandidate', (e) => {
-    if (e.candidate) answerer.addIceCandidate(e.candidate);
+    if (e.candidate) answerer.addIceCandidate(e.candidate).catch(() => {});
   });
 
   answerer.on('icecandidate', (e) => {
-    if (e.candidate) offerer.addIceCandidate(e.candidate);
+    if (e.candidate) offerer.addIceCandidate(e.candidate).catch(() => {});
   });
 
   // Set up data channel on offerer
@@ -422,11 +488,11 @@ async function createPeerConnection() {
   const offer = await offerer.createOffer();
   await offerer.setLocalDescription(offer);
 
-  await answerer.setRemoteDescription(offer);
+  await answerer.setRemoteDescription(offerer.localDescription);
   const answer = await answerer.createAnswer();
   await answerer.setLocalDescription(answer);
 
-  await offerer.setRemoteDescription(answer);
+  await offerer.setRemoteDescription(answerer.localDescription);
 
   // Wait for connection
   await new Promise(resolve => setTimeout(resolve, 2000));
@@ -477,34 +543,57 @@ new RTCPeerConnection(configuration?)
 ```
 
 #### Methods
-- `createOffer(options?)` - Create SDP offer
-- `createAnswer(options?)` - Create SDP answer
-- `setLocalDescription(description)` - Set local SDP. ICE gathering starts
-  immediately; while candidates are trickled through `icecandidate`, gathered
-  candidates are also folded into `localDescription.sdp` once gathering
+- `createOffer(options?)` - Create an SDP offer without changing signaling state
+- `createAnswer(options?)` - Create an SDP answer after a remote offer is pending
+- `setLocalDescription(description?)` - Set local SDP. If omitted, an offer or
+  answer is created implicitly from the current signaling state. ICE gathering
+  starts immediately; while candidates are trickled through `icecandidate`,
+  gathered candidates are also folded into `localDescription.sdp` once gathering
   completes for non-trickle signaling flows.
-- `setRemoteDescription(description)` - Set remote SDP
-- `addIceCandidate(candidate)` - Add remote ICE candidate
-- `createDataChannel(label, options?)` - Create data channel
-- `addEventListener(type, listener)` / `removeEventListener(type, listener)` -
-  Browser-compatible event listener methods
+- `setRemoteDescription(description)` - Set remote SDP, validate DTLS
+  fingerprint presence, update current/pending descriptions, and apply
+  offer-glare rollback when required.
+- `addIceCandidate(candidate)` - Add a remote ICE candidate or
+  end-of-candidates (`null` or `{ candidate: '' }`). A remote description must
+  already be set.
+- `createDataChannel(label, options?)` - Create a reliable data channel.
+  `ordered: false` is supported. `maxRetransmits` and `maxPacketLifeTime` are
+  rejected until PR-SCTP abandon semantics are implemented.
+- `getConfiguration()` / `setConfiguration(configuration)` - Read or replace
+  the peer-connection configuration.
+- `addEventListener(type, listener, options?)` /
+  `removeEventListener(type, listener, options?)` - Browser-compatible event
+  listener methods.
 - `close()` - Close the connection and release its transport stack (ICE/DTLS/
   SCTP sockets, timers, and buffers). Closes any open data channels first.
+- `RTCPeerConnection.generateCertificate(algorithm)` - Generate an
+  `RTCCertificate` from an ECDSA P-256 or RSA-2048 algorithm identifier.
 
 #### Properties
 - `localDescription` - Local SDP description
 - `remoteDescription` - Remote SDP description
+- `currentLocalDescription` / `currentRemoteDescription` - Stable negotiated
+  descriptions, or `null`
+- `pendingLocalDescription` / `pendingRemoteDescription` - Descriptions being
+  negotiated, or `null`
+- `canTrickleIceCandidates` - `null` before remote SDP, then `true` or `false`
 - `signalingState` - Current signaling state
 - `iceGatheringState` - ICE gathering state
 - `iceConnectionState` - ICE connection state
 - `connectionState` - Overall connection state
+- `sctp` - Underlying SCTP transport object when the stack exists, otherwise
+  `null`
 
 ### RTCDataChannel
 
 #### Methods
-- `send(data)` - Send `string`, `ArrayBuffer`, a typed array / `ArrayBufferView`, or a Node `Buffer`
-- `addEventListener(type, listener)` / `removeEventListener(type, listener)` -
-  Browser-compatible event listener methods
+- `send(data)` - Send `string`, `ArrayBuffer`, a typed array /
+  `ArrayBufferView`, Node `Buffer`, or `Blob`. Throws `InvalidStateError` if
+  the channel is not open, `TypeError` if the message exceeds the negotiated
+  SCTP `max-message-size`, and `OperationError` if the transport is unavailable.
+- `addEventListener(type, listener, options?)` /
+  `removeEventListener(type, listener, options?)` - Browser-compatible event
+  listener methods.
 - `close()` - Close the channel. The transport drops its reference and the
   channel detaches its internal listeners, so closed channels are reclaimed
   (detach your own `'message'`/`'open'` handlers if you keep the reference).
@@ -512,8 +601,10 @@ new RTCPeerConnection(configuration?)
 #### Properties
 - `label` - Channel label
 - `ordered` - Whether messages are ordered
-- `maxRetransmits` - Maximum retransmissions
-- `maxPacketLifeTime` - Maximum packet lifetime
+- `maxRetransmits` - Maximum retransmissions. Non-null partial reliability is
+  currently rejected by `createDataChannel()`.
+- `maxPacketLifeTime` - Maximum packet lifetime. Non-null partial reliability is
+  currently rejected by `createDataChannel()`.
 - `protocol` - Sub-protocol
 - `negotiated` - Whether manually negotiated
 - `id` - Channel ID
@@ -523,6 +614,63 @@ new RTCPeerConnection(configuration?)
 - `bufferedAmountLowThreshold` - Threshold for `bufferedamountlow`; the event
   fires when `bufferedAmount` crosses from above the threshold to at or below it
 - `binaryType` - `'arraybuffer'` (default) or `'blob'`; controls how received binary frames are delivered
+
+### RTCSessionDescription
+
+- `new RTCSessionDescription({ type, sdp })` - Construct a description. `type`
+  is required and must be one of `'offer'`, `'pranswer'`, `'answer'`, or
+  `'rollback'`; missing `sdp` defaults to `''`.
+- `type` / `sdp` - Read-only getters.
+- `toJSON()` - Returns `{ type, sdp }`.
+
+### RTCIceCandidate
+
+- `new RTCIceCandidate(init?)` - Construct an ICE candidate object. Missing
+  `candidate` defaults to `''`; missing `sdpMid`, `sdpMLineIndex`, and
+  `usernameFragment` default to `null`.
+- `sdpMLineIndex` is validated as an unsigned short.
+- Parsed candidate attributes include `foundation`, `component` (`'rtp'` or
+  `'rtcp'`), `protocol`, `priority`, `address`, `port`, `type`, `tcpType`,
+  `relatedAddress`, `relatedPort`, `relayProtocol`, and `url`.
+- `toJSON()` returns the W3C candidate fields, including
+  `usernameFragment: null` when no fragment is present.
+
+### RTCCertificate
+
+```javascript
+const ecdsa = await RTCPeerConnection.generateCertificate({
+  name: 'ECDSA',
+  namedCurve: 'P-256'
+});
+
+const rsa = await RTCPeerConnection.generateCertificate({
+  name: 'RSASSA-PKCS1-v1_5',
+  modulusLength: 2048,
+  publicExponent: new Uint8Array([1, 0, 1])
+});
+```
+
+- ECDSA P-256 and RSA-2048 certificate generation are supported.
+- `expires` on generation algorithms is a validity duration in milliseconds and
+  is capped at 365 days.
+- `RTCCertificate.generateCertificate()` also accepts package convenience
+  options such as `{ keyType: 'ECDSA' }` or `{ keyType: 'RSA',
+  rsaModulusLength: 2048 }`.
+- `getFingerprints()` returns SDP-ready fingerprints; `toPEM()` and
+  `fromPEM()` support serialization.
+
+Configured certificates used for actual DTLS transport must currently be ECDSA
+P-256. RSA certificate objects can be generated for W3C API compatibility, but
+RSA transport negotiation is not implemented.
+
+### RTCError
+
+- `new RTCError({ errorDetail }, message?)` creates a DOMException subclass with
+  `name === 'OperationError'`.
+- `errorDetail` is required and must be one of the W3C detail strings exposed on
+  `RTCError.DetailType`.
+- Optional `sdpLineNumber`, `sctpCauseCode`, `receivedAlert`, and `sentAlert`
+  fields are exposed as read-only getters and included by `toJSON()` when set.
 
 ## Requirements
 

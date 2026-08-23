@@ -21,16 +21,16 @@ export async function createConnectedPeers(channelLabel = 'test') {
   });
 
   // Trickle ICE candidates between the peers (the real WebRTC signaling path).
-  pc1.on('icecandidate', (e: any) => { if (e.candidate) pc2.addIceCandidate(e.candidate); });
-  pc2.on('icecandidate', (e: any) => { if (e.candidate) pc1.addIceCandidate(e.candidate); });
+  pc1.on('icecandidate', (e: any) => { if (e.candidate) void pc2.addIceCandidate(e.candidate).catch(() => {}); });
+  pc2.on('icecandidate', (e: any) => { if (e.candidate) void pc1.addIceCandidate(e.candidate).catch(() => {}); });
 
   // Signaling
   const offer = await pc1.createOffer();
   await pc1.setLocalDescription(offer);
-  await pc2.setRemoteDescription(offer as any);
+  await pc2.setRemoteDescription(pc1.localDescription as any);
   const answer = await pc2.createAnswer();
   await pc2.setLocalDescription(answer);
-  await pc1.setRemoteDescription(answer as any);
+  await pc1.setRemoteDescription(pc2.localDescription as any);
 
   // Wait for both channels to open with timeout
   await Promise.race([

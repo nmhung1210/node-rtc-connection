@@ -253,7 +253,7 @@ describe('RTCDataChannel', () => {
       });
     });
 
-    it('should throw for Blob (not implemented)', () => {
+    it('should throw for non-Blob blob-like objects', () => {
       const blob = { arrayBuffer: () => Promise.resolve(new ArrayBuffer(8)) };
       assert.throws(() => {
         channel.send(blob);
@@ -343,6 +343,16 @@ describe('RTCDataChannel', () => {
         done();
       });
       channel.emit(RTCDataChannelEvents.RECEIVE, buffer, true);
+    });
+
+    it('should emit binary frames as Blob when binaryType is blob', (t, done) => {
+      channel.binaryType = 'blob';
+      channel.on('message', async (event: any) => {
+        assert.ok(event.data instanceof Blob);
+        assert.deepStrictEqual(new Uint8Array(await event.data.arrayBuffer()), new Uint8Array([1, 2, 3]));
+        done();
+      });
+      channel.emit(RTCDataChannelEvents.RECEIVE, Buffer.from([1, 2, 3]), true);
     });
   });
 

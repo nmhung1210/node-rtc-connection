@@ -21,6 +21,7 @@ interface RTCIceCandidateInit {
   sdpMid?: string | null;
   sdpMLineIndex?: number | null;
   usernameFragment?: string | null;
+  url?: string | null;
 }
 
 /**
@@ -35,6 +36,7 @@ interface ParsedCandidateAttributes {
   port: number | null;
   type: string | null;
   tcpType: string | null;
+  relayProtocol: string | null;
   relatedAddress: string | null;
   relatedPort: number | null;
 }
@@ -46,7 +48,7 @@ interface RTCIceCandidateJSON {
   candidate: string;
   sdpMid: string | null;
   sdpMLineIndex: number | null;
-  usernameFragment?: string;
+  usernameFragment: string | null;
 }
 
 /**
@@ -79,6 +81,7 @@ class RTCIceCandidate {
    * @private {string|null}
    */
   #usernameFragment: string | null;
+  #url: string | null;
 
   #parsedAttributes: ParsedCandidateAttributes;
 
@@ -90,22 +93,23 @@ class RTCIceCandidate {
    * @param {string|null} [candidateInit.sdpMid] - Media stream ID
    * @param {number|null} [candidateInit.sdpMLineIndex] - M-line index
    * @param {string} [candidateInit.usernameFragment] - ICE username fragment
-   * @throws {TypeError} If both sdpMid and sdpMLineIndex are null
    */
   constructor(candidateInit: RTCIceCandidateInit = {}) {
-    // Validate that at least one of sdpMid or sdpMLineIndex is present
-    if (candidateInit.sdpMid === null && candidateInit.sdpMLineIndex === null) {
-      throw new TypeError('sdpMid and sdpMLineIndex are both null');
+    const sdpMid = candidateInit.sdpMid ?? null;
+    const sdpMLineIndex = candidateInit.sdpMLineIndex ?? null;
+    if (sdpMLineIndex !== null &&
+        (!Number.isInteger(sdpMLineIndex) || sdpMLineIndex < 0 || sdpMLineIndex > 0xffff)) {
+      throw new TypeError('sdpMLineIndex must be an unsigned short');
     }
 
-    this.#candidate = candidateInit.candidate || '';
+    this.#candidate = candidateInit.candidate ?? '';
 
-    this.#sdpMid = candidateInit.sdpMid !== undefined ? candidateInit.sdpMid : null;
+    this.#sdpMid = sdpMid;
 
-    this.#sdpMLineIndex = candidateInit.sdpMLineIndex !== undefined ?
-      candidateInit.sdpMLineIndex : null;
+    this.#sdpMLineIndex = sdpMLineIndex;
 
-    this.#usernameFragment = candidateInit.usernameFragment || null;
+    this.#usernameFragment = candidateInit.usernameFragment ?? null;
+    this.#url = candidateInit.url ?? null;
 
     // Parse candidate string for detailed attributes
     this.#parsedAttributes = this.#parseCandidate(this.#candidate);
@@ -120,7 +124,7 @@ class RTCIceCandidate {
    * @returns {Object} Parsed attributes
    */
   #parseCandidate(candidateStr: string): ParsedCandidateAttributes {
-    const attrs: ParsedCandidateAttributes = {
+    const emptyAttrs = (): ParsedCandidateAttributes => ({
       foundation: null,
       component: null,
       protocol: null,
@@ -129,45 +133,69 @@ class RTCIceCandidate {
       port: null,
       type: null,
       tcpType: null,
+      relayProtocol: null,
       relatedAddress: null,
       relatedPort: null,
-    };
+    });
 
     if (!candidateStr || !candidateStr.startsWith('candidate:')) {
-      return attrs;
+      return emptyAttrs();
     }
 
     // Remove "candidate:" prefix
     const parts = candidateStr.substring(10).trim().split(/\s+/);
 
-    if (parts.length < 8) {
-      return attrs;
+    if (parts.length < 8 || parts[6] !== 'typ') {
+      return emptyAttrs();
+    }
+
+    const component = parts[1] === '1' ? 'rtp' : parts[1] === '2' ? 'rtcp' : null;
+    const protocol = parts[2]!.toLowerCase();
+    const priority = Number(parts[3]);
+    const port = Number(parts[5]);
+    const type = parts[7]!;
+    if (!component ||
+        (protocol !== 'udp' && protocol !== 'tcp') ||
+        !Number.isInteger(priority) || priority < 0 || priority > 0xffffffff ||
+        !Number.isInteger(port) || port < 0 || port > 65535 ||
+        !['host', 'srflx', 'prflx', 'relay'].includes(type)) {
+      return emptyAttrs();
     }
 
     // Parse fixed fields
+    const attrs = emptyAttrs();
     attrs.foundation = parts[0]!;
-    attrs.component = parts[1]!;
-    attrs.protocol = parts[2]!.toLowerCase();
-    attrs.priority = parseInt(parts[3]!, 10);
+    attrs.component = component;
+    attrs.protocol = protocol;
+    attrs.priority = priority;
     attrs.address = parts[4]!;
-    attrs.port = parseInt(parts[5]!, 10);
-
-    // parts[6] should be "typ"
-    if (parts[6] === 'typ') {
-      attrs.type = parts[7]!;
-    }
+    attrs.port = port;
+    attrs.type = type;
 
     // Parse optional attributes
     for (let i = 8; i < parts.length; i += 2) {
       const key = parts[i];
       const value = parts[i + 1];
+      if (value === undefined) return emptyAttrs();
 
       if (key === 'raddr') {
-        attrs.relatedAddress = value!;
+        attrs.relatedAddress = value;
       } else if (key === 'rport') {
-        attrs.relatedPort = parseInt(value!, 10);
+        const relatedPort = Number(value);
+        if (!Number.isInteger(relatedPort) || relatedPort < 0 || relatedPort > 65535) {
+          return emptyAttrs();
+        }
+        attrs.relatedPort = relatedPort;
       } else if (key === 'tcptype') {
-        attrs.tcpType = value!;
+        if (!['active', 'passive', 'so'].includes(value)) {
+          return emptyAttrs();
+        }
+        attrs.tcpType = value;
+      } else if (key === 'relay-protocol') {
+        const relayProtocol = value.toLowerCase();
+        if (['udp', 'tcp', 'tls'].includes(relayProtocol)) {
+          attrs.relayProtocol = relayProtocol;
+        }
       }
     }
 
@@ -273,6 +301,14 @@ class RTCIceCandidate {
   }
 
   /**
+   * Relay transport protocol for TURN relay candidates, when signaled.
+   * @type {string|null}
+   */
+  get relayProtocol(): string | null {
+    return this.#parsedAttributes.relayProtocol;
+  }
+
+  /**
    * Related address for reflexive/relay candidates.
    * @type {string|null}
    */
@@ -289,6 +325,14 @@ class RTCIceCandidate {
   }
 
   /**
+   * ICE server URL that produced this candidate, when available.
+   * @type {string|null}
+   */
+  get url(): string | null {
+    return this.#url;
+  }
+
+  /**
    * Converts candidate to JSON representation.
    * @returns {Object} JSON representation
    */
@@ -297,11 +341,8 @@ class RTCIceCandidate {
       candidate: this.#candidate,
       sdpMid: this.#sdpMid,
       sdpMLineIndex: this.#sdpMLineIndex,
+      usernameFragment: this.#usernameFragment,
     };
-
-    if (this.#usernameFragment) {
-      json.usernameFragment = this.#usernameFragment;
-    }
 
     return json;
   }

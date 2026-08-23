@@ -145,4 +145,31 @@ describe('Data channel stack', () => {
     await waitForCondition(() => local.bufferedAmount === 0 && lowHits === 1);
     assert.strictEqual(lowHits, 1);
   });
+
+  it('closes both channel sides using SCTP stream reset', async () => {
+    const { clientMgr, serverMgr } = await setup();
+    const remoteP = new Promise<any>((resolve) => {
+      serverMgr.on('open-request', (info: any) => {
+        const ch = new RTCDataChannel(info.label, { ordered: info.ordered });
+        serverMgr.acceptChannel(ch, info);
+        resolve(ch);
+      });
+    });
+    const local = new RTCDataChannel('close-me', { ordered: true });
+    const localOpen = new Promise((r) => local.on('open', r));
+    clientMgr.openChannel(local, { ordered: true });
+    await localOpen;
+    const remote = await remoteP;
+
+    let remoteClosing = 0;
+    remote.on('closing', () => { remoteClosing++; });
+    const localClosed = new Promise((r) => local.on('close', r));
+    const remoteClosed = new Promise((r) => remote.on('close', r));
+    local.close();
+
+    await Promise.all([localClosed, remoteClosed]);
+    assert.strictEqual(local.readyState, 'closed');
+    assert.strictEqual(remote.readyState, 'closed');
+    assert.strictEqual(remoteClosing, 1);
+  });
 });

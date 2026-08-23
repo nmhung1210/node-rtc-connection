@@ -34,6 +34,7 @@ import { RTCSessionDescription, RTCSdpType } from './sdp/RTCSessionDescription';
 import {
   RTCPeerConnection,
   RTCSignalingState,
+  RTCIceConnectionState,
   RTCIceGatheringState,
   RTCPeerConnectionState,
 } from './peerconnection/RTCPeerConnection';
@@ -60,6 +61,7 @@ export {
   // PeerConnection
   RTCPeerConnection,
   RTCSignalingState,
+  RTCIceConnectionState,
   RTCIceGatheringState,
   RTCPeerConnectionState,
 };
