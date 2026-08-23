@@ -20,7 +20,8 @@ ships type declarations.
 - ✅ **STUN/TURN** (RFC 5389/5766): NAT traversal and relay for restrictive networks, including encrypted `turns:` (TURN-over-DTLS and TURN-over-TLS)
 - ✅ **DTLS 1.2** (RFC 6347): `ECDHE_ECDSA_AES128_GCM`, mutual auth, self-signed ECDSA certs
 - ✅ **SCTP + DCEP** (RFC 8831/8832): ordered/unordered data channels, string + binary
-- ✅ **W3C API**: familiar `RTCPeerConnection` / `RTCDataChannel` surface
+- ✅ **W3C API**: familiar `RTCPeerConnection` / `RTCDataChannel` surface,
+  including `on...` handlers and `addEventListener`
 - ✅ **Pure Node.js, no native deps**; CommonJS + ESM bundles with TypeScript types
 
 ## Installation
@@ -351,6 +352,21 @@ pc.on('negotiationneeded', () => {
 });
 ```
 
+EventEmitter listeners, W3C property handlers, and `addEventListener` are all
+supported for public peer-connection and data-channel events:
+
+```javascript
+pc.onicecandidate = (event) => {
+  if (event.candidate) signaling.send(event.candidate);
+};
+
+pc.addEventListener('datachannel', (event) => {
+  event.channel.onmessage = (messageEvent) => {
+    console.log(messageEvent.data);
+  };
+});
+```
+
 ## Complete Example: Two-Peer Communication
 
 ```javascript
@@ -463,10 +479,15 @@ new RTCPeerConnection(configuration?)
 #### Methods
 - `createOffer(options?)` - Create SDP offer
 - `createAnswer(options?)` - Create SDP answer
-- `setLocalDescription(description)` - Set local SDP
+- `setLocalDescription(description)` - Set local SDP. ICE gathering starts
+  immediately; while candidates are trickled through `icecandidate`, gathered
+  candidates are also folded into `localDescription.sdp` once gathering
+  completes for non-trickle signaling flows.
 - `setRemoteDescription(description)` - Set remote SDP
 - `addIceCandidate(candidate)` - Add remote ICE candidate
 - `createDataChannel(label, options?)` - Create data channel
+- `addEventListener(type, listener)` / `removeEventListener(type, listener)` -
+  Browser-compatible event listener methods
 - `close()` - Close the connection and release its transport stack (ICE/DTLS/
   SCTP sockets, timers, and buffers). Closes any open data channels first.
 
@@ -482,6 +503,8 @@ new RTCPeerConnection(configuration?)
 
 #### Methods
 - `send(data)` - Send `string`, `ArrayBuffer`, a typed array / `ArrayBufferView`, or a Node `Buffer`
+- `addEventListener(type, listener)` / `removeEventListener(type, listener)` -
+  Browser-compatible event listener methods
 - `close()` - Close the channel. The transport drops its reference and the
   channel detaches its internal listeners, so closed channels are reclaimed
   (detach your own `'message'`/`'open'` handlers if you keep the reference).
@@ -495,7 +518,10 @@ new RTCPeerConnection(configuration?)
 - `negotiated` - Whether manually negotiated
 - `id` - Channel ID
 - `readyState` - Current state ('connecting', 'open', 'closing', 'closed')
-- `bufferedAmount` - Bytes queued to send
+- `bufferedAmount` - Bytes queued for outbound SCTP DATA that have not yet
+  been acknowledged by the peer
+- `bufferedAmountLowThreshold` - Threshold for `bufferedamountlow`; the event
+  fires when `bufferedAmount` crosses from above the threshold to at or below it
 - `binaryType` - `'arraybuffer'` (default) or `'blob'`; controls how received binary frames are delivered
 
 ## Requirements
