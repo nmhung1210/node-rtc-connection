@@ -168,6 +168,35 @@ export function withCandidates(
   return lines.join('\r\n') + '\r\n';
 }
 
+export function withCandidate(sdp: string, candidate: string): string {
+  const line = candidateAttributeLine({ candidate });
+  if (!line) return sdp;
+  const lines = sdp.split(/\r?\n/).filter((existing) => existing.length > 0);
+  if (lines.includes(line)) return lines.join('\r\n') + '\r\n';
+  const endIndex = lines.findIndex((existing) => existing === 'a=end-of-candidates');
+  if (endIndex === -1) {
+    lines.push(line);
+  } else {
+    lines.splice(endIndex, 0, line);
+  }
+  return lines.join('\r\n') + '\r\n';
+}
+
+export function hasTrickleIce(sdp: string): boolean {
+  return sdp.split(/\r?\n/).some((line) =>
+    line.startsWith('a=ice-options:') &&
+    line.slice(14).trim().split(/\s+/).includes('trickle')
+  );
+}
+
+export function countMediaSections(sdp: string): number {
+  return sdp.split(/\r?\n/).filter((line) => line.startsWith('m=')).length;
+}
+
+export function hasMid(sdp: string, mid: string): boolean {
+  return sdp.split(/\r?\n/).some((line) => line === `a=mid:${mid}`);
+}
+
 export function generateOffer(opts: GenerateOptions): string {
   return buildSdp({ ...opts, kind: 'offer', setup: opts.setup || 'actpass' });
 }
@@ -239,15 +268,27 @@ export function parseCandidateLine(str: string): ParsedCandidate | null {
   // candidate:<foundation> <component> <protocol> <priority> <address> <port> typ <type> ...
   const s = str.startsWith('candidate:') ? str.slice('candidate:'.length) : str;
   const t = s.split(/\s+/);
-  if (t.length < 8) return null;
+  if (t.length < 8 || t[6] !== 'typ') return null;
+  const component = Number(t[1]);
+  const protocol = t[2]!.toLowerCase();
+  const priority = Number(t[3]);
+  const port = Number(t[5]);
+  const type = t[7]!;
+  if (!Number.isInteger(component) || component < 1 || component > 2 ||
+      (protocol !== 'udp' && protocol !== 'tcp') ||
+      !Number.isInteger(priority) || priority < 0 || priority > 0xffffffff ||
+      !Number.isInteger(port) || port < 0 || port > 65535 ||
+      !['host', 'srflx', 'prflx', 'relay'].includes(type)) {
+    return null;
+  }
   return {
     candidate: str.startsWith('candidate:') ? str : 'candidate:' + str,
     foundation: t[0]!,
-    component: parseInt(t[1]!, 10),
-    protocol: t[2]!.toLowerCase(),
-    priority: parseInt(t[3]!, 10) >>> 0,
+    component,
+    protocol,
+    priority,
     address: t[4]!,
-    port: parseInt(t[5]!, 10),
-    type: t[7]!,
+    port,
+    type,
   };
 }
